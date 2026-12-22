@@ -1,5 +1,6 @@
 package com.miniredis.command;
 
+import com.miniredis.store.FakeClock;
 import com.miniredis.store.MemoryStore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -14,12 +15,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class CommandExecutorTest {
 
+    private FakeClock clock;
     private MemoryStore store;
     private CommandExecutor executor;
 
     @BeforeEach
     void setUp() {
-        store = new MemoryStore();
+        clock = new FakeClock(0);
+        store = new MemoryStore(clock);
         executor = new CommandExecutor(store);
         // ^ We keep a reference to the store so tests can look inside it and
         //   confirm the executor really changed it, not just replied nicely.
@@ -83,6 +86,55 @@ class CommandExecutorTest {
     void commandNamesAreCaseInsensitive() {
         assertEquals("OK", executor.execute("set name alice"));
         assertEquals("alice", executor.execute("Get name"));
+    }
+
+    // ---------- expiration commands ----------
+
+    @Test
+    void setWithExExpiresAfterSeconds() {
+        assertEquals("OK", executor.execute("SET k v EX 10"));
+        clock.advanceMillis(9_000);
+        assertEquals("v", executor.execute("GET k"));
+        clock.advanceMillis(1_000);
+        assertEquals("(nil)", executor.execute("GET k"));
+    }
+
+    @Test
+    void exKeywordIsCaseInsensitive() {
+        assertEquals("OK", executor.execute("SET k v ex 10"));
+        assertEquals("10", executor.execute("TTL k"));
+    }
+
+    @Test
+    void expireAndTtlWorkTogether() {
+        executor.execute("SET k v");
+        assertEquals("-1", executor.execute("TTL k"));
+        assertEquals("1", executor.execute("EXPIRE k 30"));
+        assertEquals("30", executor.execute("TTL k"));
+        clock.advanceMillis(10_500);
+        assertEquals("20", executor.execute("TTL k"));
+        // ^ 19.5 s left, rounded UP to 20.
+    }
+
+    @Test
+    void ttlIsMinusTwoForMissingKey() {
+        assertEquals("-2", executor.execute("TTL nothing"));
+    }
+
+    @Test
+    void expireRepliesZeroForMissingKey() {
+        assertEquals("0", executor.execute("EXPIRE nothing 10"));
+    }
+
+    @Test
+    void badTtlValuesReplyErr() {
+        assertTrue(executor.execute("SET k v EX abc").startsWith("ERR"));
+        assertTrue(executor.execute("SET k v EX 0").startsWith("ERR"));
+        assertTrue(executor.execute("SET k v EX -5").startsWith("ERR"));
+        assertTrue(executor.execute("EXPIRE k notanumber").startsWith("ERR"));
+        assertTrue(executor.execute("SET k v PX 10").startsWith("ERR"));
+        // ^ PX (milliseconds) is a real Redis option we do NOT support.
+        assertTrue(executor.execute("SET k v EX").startsWith("ERR"));
     }
 
     // ---------- error paths: must REPLY with ERR, never throw ----------

@@ -8,18 +8,21 @@ persistence and the RESP2 protocol.
 
 ## Status
 
-Phase 2 complete: storage engine plus a command processor. Nothing is runnable over the network yet.
+Phase 4 complete: TCP server with a simple line protocol, plus key expiration. Clients are served one at a time.
 
 ## Supported commands
 
 | Command           | Reply                              |
 |-------------------|------------------------------------|
 | `PING`            | `PONG`                             |
-| `SET key value`   | `OK`                               |
+| `SET key value [EX seconds]` | `OK`                    |
 | `GET key`         | the value, or `(nil)`              |
 | `DEL key`         | `1` if removed, `0` if missing     |
 | `EXISTS key`      | `1` or `0`                         |
+| `EXPIRE key seconds` | `1` if set, `0` if no such key  |
+| `TTL key`         | seconds left, `-1` no expiry, `-2` no key |
 | `DBSIZE`          | number of keys                     |
+| `QUIT`            | `BYE`, then the connection closes  |
 
 Command names are case-insensitive. Errors are replied as `ERR <message>`.
 
@@ -33,6 +36,30 @@ Command names are case-insensitive. Errors are replied as `ERR <message>`.
 ```bash
 mvn test
 ```
+
+## Run
+
+```bash
+mvn package
+java -jar target/miniredis-server-0.1.0-SNAPSHOT.jar        # listens on 6379
+java -jar target/miniredis-server-0.1.0-SNAPSHOT.jar 6390   # or any port
+```
+
+Talk to it from another terminal with netcat. One command per line, `QUIT` to leave:
+
+```bash
+nc localhost 6379
+PING
+PONG
+SET name alice
+OK
+GET name
+alice
+QUIT
+BYE
+```
+
+The protocol is plain text, not RESP, so standard Redis clients will not work yet.
 
 ## Project layout
 
@@ -60,3 +87,9 @@ DEVELOPMENT_LOG.md             progress, decisions, next steps
 
 This is a learning project. It implements a small subset of Redis commands and does not aim for
 Redis compatibility or production use.
+
+- One client is served at a time (until Phase 5).
+- Expired keys are removed lazily on access. Active cleanup (`purgeExpired`) exists but is not
+  scheduled yet, so `DBSIZE` may count expired keys that nobody has touched.
+- `DEL` on an expired-but-unpurged key returns `1`; Redis returns `0`.
+- Only `EX` (seconds) is supported on `SET`; no `PX`, `NX` or `XX`.

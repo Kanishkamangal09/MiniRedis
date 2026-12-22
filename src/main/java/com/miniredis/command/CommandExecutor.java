@@ -60,6 +60,8 @@ public class CommandExecutor {
             case "DEL" -> del(command);
             case "EXISTS" -> exists(command);
             case "DBSIZE" -> dbsize(command);
+            case "EXPIRE" -> expire(command);
+            case "TTL" -> ttl(command);
             default -> throw new CommandException(
                     "unknown command '" + command.name() + "'");
         };
@@ -76,9 +78,39 @@ public class CommandExecutor {
     }
 
     private String set(Command command) {
+        // Two accepted shapes: "SET key value" and "SET key value EX seconds".
+        if (command.argCount() == 2) {
+            store.set(command.args().get(0), command.args().get(1));
+            return "OK";
+        }
+        if (command.argCount() == 4 && command.args().get(2).equalsIgnoreCase("EX")) {
+            long seconds = parsePositiveLong(command.args().get(3));
+            store.set(command.args().get(0), command.args().get(1), seconds * 1000);
+            // ^ The client speaks seconds (like Redis); the store speaks
+            //   milliseconds. The conversion lives here, at the boundary,
+            //   so the store never has to know about the command syntax.
+            return "OK";
+        }
+        throw new CommandException("syntax error, expected: SET key value [EX seconds]");
+    }
+
+    private String expire(Command command) {
         requireArgs(command, 2);
-        store.set(command.args().get(0), command.args().get(1));
-        return "OK";
+        long seconds = parsePositiveLong(command.args().get(1));
+        return store.expire(command.args().get(0), seconds * 1000) ? "1" : "0";
+    }
+
+    private String ttl(Command command) {
+        requireArgs(command, 1);
+        long millis = store.ttlMillis(command.args().get(0));
+        if (millis < 0) {
+            return String.valueOf(millis);
+            // ^ -1 and -2 are special markers, pass them through unchanged.
+        }
+        return String.valueOf((millis + 999) / 1000);
+        // ^ Round UP to whole seconds: 1 ms left is reported as 1, not 0.
+        //   Integer division truncates, so we add 999 first. Reporting 0 for
+        //   a key that still exists would confuse clients.
     }
 
     private String get(Command command) {
@@ -104,6 +136,25 @@ public class CommandExecutor {
         // ^ store.size() is an int; the reply must be a String.
         //   String.valueOf(42) gives "42". ("" + store.size() also works but
         //   valueOf states the intent: convert this number to text.)
+    }
+
+    /**
+     * Parses a client-supplied integer that must be > 0 (a TTL in seconds).
+     */
+    private static long parsePositiveLong(String text) {
+        long value;
+        try {
+            value = Long.parseLong(text);
+        } catch (NumberFormatException e) {
+        // ^ parseLong throws this on anything that is not a whole number.
+        //   We translate it into OUR exception type so the client gets a tidy
+        //   "ERR ..." reply instead of a Java class name.
+            throw new CommandException("value is not an integer or out of range");
+        }
+        if (value <= 0) {
+            throw new CommandException("invalid expire time, must be > 0");
+        }
+        return value;
     }
 
     /**

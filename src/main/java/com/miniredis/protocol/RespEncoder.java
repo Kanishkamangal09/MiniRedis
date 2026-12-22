@@ -1,6 +1,9 @@
 package com.miniredis.protocol;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
@@ -13,13 +16,27 @@ public final class RespEncoder {
     private RespEncoder() {
     }
 
-    /** Encodes a reply for sending to a client. */
+    /** Encodes a reply into a new byte array. Handy for tests. */
     public static byte[] encode(Reply reply) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        // ^ An in-memory byte buffer that grows as we write. We build the
-        //   whole reply first, then send it with one write().
-        write(reply, out);
+        try {
+            writeTo(reply, out);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+            // ^ Cannot happen: writing to memory never fails. The compiler
+            //   still requires us to handle the checked exception.
+        }
         return out.toByteArray();
+    }
+
+    /**
+     * Writes a reply straight into a stream, e.g. the socket's buffered output.
+     * Phase 10: the server uses this instead of encode(), which built every
+     * reply in a temporary array first and then copied it, two extra
+     * allocations per reply that the profiler flagged.
+     */
+    public static void writeTo(Reply reply, OutputStream out) throws IOException {
+        write(reply, out);
     }
 
     /**
@@ -28,27 +45,43 @@ public final class RespEncoder {
      */
     public static byte[] encodeCommand(List<String> words) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        writeAscii(out, "*" + words.size() + "\r\n");
-        for (String word : words) {
-            writeBulk(out, word);
+        try {
+            writeHeader(out, '*', words.size());
+            for (String word : words) {
+                writeBulk(out, word);
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
         return out.toByteArray();
     }
 
-    private static void write(Reply reply, ByteArrayOutputStream out) {
+    private static final byte[] CRLF = {'\r', '\n'};
+    private static final byte[] NULL_BULK = "$-1\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] OK = "+OK\r\n".getBytes(StandardCharsets.US_ASCII);
+    // ^ Fixed replies prepared once, so sending them creates no objects.
+
+    private static void write(Reply reply, OutputStream out) throws IOException {
         switch (reply) {
-            case Reply.SimpleString s -> writeAscii(out, "+" + singleLine(s.value()) + "\r\n");
-            case Reply.ErrorReply e -> writeAscii(out, "-" + singleLine(e.message()) + "\r\n");
-            case Reply.IntegerReply i -> writeAscii(out, ":" + i.value() + "\r\n");
+            case Reply.SimpleString s -> {
+                if (s == Reply.OK) {
+                    out.write(OK);
+                    // ^ The most common reply of all gets a precomputed shortcut.
+                } else {
+                    writeLine(out, '+', s.value());
+                }
+            }
+            case Reply.ErrorReply e -> writeLine(out, '-', e.message());
+            case Reply.IntegerReply i -> writeHeader(out, ':', i.value());
             case Reply.BulkString b -> {
                 if (b.value() == null) {
-                    writeAscii(out, "$-1\r\n");
+                    out.write(NULL_BULK);
                 } else {
                     writeBulk(out, b.value());
                 }
             }
             case Reply.ArrayReply a -> {
-                writeAscii(out, "*" + a.elements().size() + "\r\n");
+                writeHeader(out, '*', a.elements().size());
                 for (Reply element : a.elements()) {
                     write(element, out);
                 }
@@ -56,15 +89,45 @@ public final class RespEncoder {
         }
     }
 
-    private static void writeBulk(ByteArrayOutputStream out, String value) {
+    /** "+text\r\n" or "-text\r\n", with CR/LF removed from the text. */
+    private static void writeLine(OutputStream out, char prefix, String text) throws IOException {
+        out.write(prefix);
+        out.write(singleLine(text).getBytes(StandardCharsets.UTF_8));
+        out.write(CRLF);
+    }
+
+    /**
+     * A type byte followed by a number and CRLF, e.g. "$5\r\n" or ":42\r\n",
+     * written digit by digit instead of building a String first.
+     */
+    private static void writeHeader(OutputStream out, char prefix, long value) throws IOException {
+        out.write(prefix);
+        if (value < 0) {
+            out.write('-');
+            value = -value;
+        }
+        byte[] digits = new byte[20];
+        int i = digits.length;
+        do {
+            digits[--i] = (byte) ('0' + value % 10);
+            value /= 10;
+        } while (value > 0);
+        // ^ Produces digits from the right: 42 % 10 = 2, then 4 % 10 = 4.
+        //   The small array stays local, so the JVM usually avoids a real
+        //   heap allocation for it ("escape analysis").
+        out.write(digits, i, digits.length - i);
+        out.write(CRLF);
+    }
+
+    private static void writeBulk(OutputStream out, String value) throws IOException {
         byte[] data = value.getBytes(StandardCharsets.UTF_8);
-        writeAscii(out, "$" + data.length + "\r\n");
+        writeHeader(out, '$', data.length);
         // ^ data.length, NOT value.length(): the length on the wire is in
         //   BYTES. "café".length() is 4 characters, but it is 5 bytes in UTF-8.
         //   Sending 4 would make the client read one byte too few and then
         //   misread everything after it.
-        out.writeBytes(data);
-        writeAscii(out, "\r\n");
+        out.write(data);
+        out.write(CRLF);
     }
 
     /**
@@ -77,7 +140,4 @@ public final class RespEncoder {
         return text.replace('\r', ' ').replace('\n', ' ');
     }
 
-    private static void writeAscii(ByteArrayOutputStream out, String text) {
-        out.writeBytes(text.getBytes(StandardCharsets.UTF_8));
-    }
 }

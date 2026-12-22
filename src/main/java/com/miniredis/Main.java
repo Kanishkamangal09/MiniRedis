@@ -59,7 +59,7 @@ public final class Main {
             System.out.println("Persistence disabled: data will be lost when the server stops");
         }
 
-        RedisServer server = new RedisServer(config.port(), executor);
+        RedisServer server = new RedisServer(config.port(), config.maxClients(), executor);
         ExpirationSweeper sweeper = new ExpirationSweeper(store, 1_000);
 
         AppendOnlyFile aofToClose = aof;

@@ -6,10 +6,10 @@ import com.miniredis.protocol.Reply;
 import com.miniredis.protocol.RespEncoder;
 import com.miniredis.protocol.RespReader;
 
-import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -20,7 +20,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * TCP server for MiniRedis.
@@ -38,18 +37,18 @@ import java.util.concurrent.atomic.AtomicInteger;
  *       because the server can no longer tell where the next command starts.</li>
  * </ul>
  *
- * Concurrency (Phase 5): one acceptor thread hands each connection to a
- * fixed-size thread pool, so up to {@code maxClients} clients are served at
- * the same time. Further clients wait in the pool's queue until a thread
- * frees up. All clients share one {@link CommandExecutor} and therefore one
- * store, which is why the store must be thread-safe.
+ * Concurrency: one acceptor thread hands each connection to its own VIRTUAL
+ * thread (Phase 10; Phase 5 used a fixed pool of 64 platform threads). Up to
+ * {@code maxClients} clients may be connected at once; one more is refused with
+ * an error, as Redis does. All clients share one {@link CommandExecutor} and
+ * therefore one store, which is why the store must be thread-safe.
  */
 public class RedisServer {
 
     /** The port real Redis uses. We default to it for familiarity. */
     public static final int DEFAULT_PORT = 6379;
-    /** How many clients are served simultaneously by default. */
-    public static final int DEFAULT_MAX_CLIENTS = 64;
+    /** How many clients may be connected at once by default. Same as Redis. */
+    public static final int DEFAULT_MAX_CLIENTS = 10_000;
 
     private final int requestedPort;
     private final int maxClients;
@@ -61,15 +60,8 @@ public class RedisServer {
     private ServerSocket serverSocket;
     private Thread acceptThread;
     private ExecutorService workers;
-    private final AtomicInteger workerCounter = new AtomicInteger();
-    // ^ An AtomicInteger is an int that many threads can update safely
-    //   WITHOUT a lock. incrementAndGet() reads, adds one and writes back as
-    //   a single indivisible CPU operation. A plain "int counter; counter++"
-    //   is actually three steps (read, add, write), and two threads can
-    //   interleave them and produce the same number twice.
-    // ^ The thread pool. "ExecutorService" is the interface: "something that
-    //   runs tasks for me". We never create threads by hand for clients;
-    //   we hand the pool a task and it picks a thread.
+    // ^ "ExecutorService" is the interface: "something that runs tasks for
+    //   me". Since Phase 10 it starts one virtual thread per task.
 
     public RedisServer(int port, CommandExecutor executor) {
         this(port, DEFAULT_MAX_CLIENTS, executor);
@@ -77,7 +69,7 @@ public class RedisServer {
 
     /**
      * @param port       the port to listen on, or 0 to let the OS pick a free one
-     * @param maxClients how many clients may be served at once (pool size)
+     * @param maxClients how many clients may be connected at once
      * @param executor   the command executor every client will share
      */
     public RedisServer(int port, int maxClients, CommandExecutor executor) {
@@ -101,13 +93,24 @@ public class RedisServer {
      */
     public void start() throws IOException {
         serverSocket = new ServerSocket(requestedPort);
-        workers = Executors.newFixedThreadPool(maxClients,
-                r -> new Thread(r, "miniredis-worker-" + workerCounter.incrementAndGet()));
-        // ^ A FIXED pool creates at most maxClients threads and reuses them.
-        //   Creating a thread per connection and throwing it away is wasteful;
-        //   creating unlimited threads lets a flood of clients exhaust memory.
-        //   A fixed pool is the safe middle ground. Tasks beyond the limit
-        //   wait in an internal queue.
+        workers = Executors.newThreadPerTaskExecutor(
+                Thread.ofVirtual().name("miniredis-client-", 1).factory());
+        // ^ PHASE 10 FIX. Phase 5 used a fixed pool of 64 PLATFORM threads.
+        //   Benchmarking with 100 clients exposed the flaw: a thread stays
+        //   busy for as long as its client is CONNECTED, even when the client
+        //   is idle. Clients 65-100 waited in the queue forever, and anyone
+        //   could lock the server by opening 64 idle connections.
+        //
+        //   A platform thread is an operating-system thread (about 1 MB of
+        //   stack, so a few thousand at most). A VIRTUAL thread (Java 21) is
+        //   managed by the JVM and costs a few hundred bytes. When it blocks
+        //   on a socket read, the JVM parks it and reuses the underlying OS
+        //   thread for another virtual thread. So we can keep the simple
+        //   "one thread per client, blocking reads" code and still hold
+        //   thousands of mostly idle connections.
+        //
+        //   name("miniredis-client-", 1) numbers them 1, 2, 3... for logs
+        //   and thread dumps.
         acceptThread = new Thread(this::acceptLoop, "miniredis-acceptor");
         acceptThread.start();
     }
@@ -165,7 +168,7 @@ public class RedisServer {
     // ---------- internals ----------
 
     private void acceptLoop() {
-        System.out.println("MiniRedis listening on port " + port() + " (max " + maxClients + " concurrent clients)");
+        System.out.println("MiniRedis listening on port " + port() + " (max " + maxClients + " clients)");
         while (true) {
             Socket client;
             try {
@@ -176,6 +179,12 @@ public class RedisServer {
             } catch (IOException e) {
                 System.err.println("accept failed: " + e.getMessage());
                 continue;
+            }
+            if (openClients.size() >= maxClients) {
+                refuse(client);
+                continue;
+                // ^ Only this thread ADDS to openClients (others only remove),
+                //   so the count cannot grow between the check and the add.
             }
             openClients.add(client);
             workers.submit(() -> handleClient(client));
@@ -190,13 +199,13 @@ public class RedisServer {
         String name = Thread.currentThread().getName();
         System.out.println("[" + name + "] client connected: " + client.getRemoteSocketAddress());
         try (client;
-             BufferedInputStream in = new BufferedInputStream(client.getInputStream());
+             InputStream in = client.getInputStream();
              OutputStream out = new BufferedOutputStream(client.getOutputStream())) {
         // ^ Since Phase 8 we work with BYTES (InputStream/OutputStream), not
         //   characters (Reader/Writer). RESP lengths count bytes, so turning
         //   the stream into characters first would make those counts wrong.
-        //   The Buffered* wrappers make "read one byte" cheap: they fetch a
-        //   big chunk from the socket once and hand it out byte by byte.
+        //   RespReader buffers the input itself (Phase 10); BufferedOutputStream
+        //   collects reply bytes so each flush is one socket write.
             RespReader reader = new RespReader(in);
             while (true) {
                 List<String> words;
@@ -204,6 +213,7 @@ public class RedisServer {
                     words = reader.readCommand();
                 } catch (ProtocolException e) {
                     send(out, Reply.error("ERR Protocol error: " + e.getMessage()));
+                    out.flush();
                     break;
                     // ^ We no longer know where the next command starts, so the
                     //   only safe thing is to close the connection.
@@ -216,12 +226,14 @@ public class RedisServer {
                     // ^ The client closed the connection cleanly.
                 }
                 if (words.isEmpty()) {
+                    flushIfIdle(reader, out);
                     continue;
                     // ^ A blank inline line (someone pressed Enter in netcat).
                     //   Redis ignores these without replying, and so do we.
                 }
                 if (words.get(0).equalsIgnoreCase("QUIT")) {
                     send(out, Reply.OK);
+                    out.flush();
                     break;
                 }
                 send(out, executor.execute(words));
@@ -229,6 +241,7 @@ public class RedisServer {
                 //   the SAME executor and store. That is safe only because the
                 //   executor holds no per-request state and the store is
                 //   thread-safe.
+                flushIfIdle(reader, out);
             }
         } catch (IOException e) {
             System.err.println("[" + name + "] client error: " + e.getMessage());
@@ -243,13 +256,38 @@ public class RedisServer {
         System.out.println("[" + name + "] client disconnected");
     }
 
+    /** Too many clients: tell this one why, then hang up. Same message as Redis. */
+    private static void refuse(Socket client) {
+        try (client) {
+            client.getOutputStream().write(
+                    RespEncoder.encode(Reply.error("ERR max number of clients reached")));
+        } catch (IOException e) {
+            // the client is being turned away anyway
+        }
+    }
+
+    /** Adds a reply to the output buffer. Nothing is sent until a flush. */
     private static void send(OutputStream out, Reply reply) throws IOException {
-        out.write(RespEncoder.encode(reply));
-        out.flush();
-        // ^ flush() after every reply, as before. Pipelining still works: the
-        //   client's extra commands simply wait in our input buffer until we
-        //   loop round to read them. (Flushing only when no more input is
-        //   waiting would save system calls; a Phase 10 optimisation idea.)
+        RespEncoder.writeTo(reply, out);
+    }
+
+    /**
+     * Sends the buffered replies, unless the client has already sent more
+     * commands that we have not processed yet.
+     *
+     * Phase 10: before, every reply was flushed on its own, so a pipeline of
+     * 16 commands cost 16 socket writes (16 system calls). Now replies pile up
+     * in the buffer while more commands are waiting, and go out together in
+     * one write once the input runs dry.
+     *
+     * It can never leave a client waiting: if nothing more is buffered, we
+     * flush BEFORE blocking on the next read. Redis batches its replies in the
+     * same way.
+     */
+    private static void flushIfIdle(RespReader reader, OutputStream out) throws IOException {
+        if (!reader.hasBufferedInput()) {
+            out.flush();
+        }
     }
 
     private static void closeQuietly(java.io.Closeable c) {

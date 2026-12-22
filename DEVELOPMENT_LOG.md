@@ -2,7 +2,7 @@
 
 ## Current phase
 
-Phase 9 (Spring Boot REST API) implemented and tested. Next: Phase 10 (performance and benchmarking).
+Phase 10 (performance) complete. All roadmap phases done. Next: portfolio wrap-up (final README pass, resume and interview material).
 
 ## Environment (verified 2026-11-19)
 
@@ -56,11 +56,16 @@ Phase 9 (Spring Boot REST API) implemented and tested. Next: Phase 10 (performan
 - [x] Phase 9: Spring layer: `@ConfigurationProperties` record with validation, `@Bean` client with destroy method, `KeyValueService`, `KeyController` (GET/PUT/DELETE/increment), `GlobalExceptionHandler` (ProblemDetail: 404/400/409/502/503), `MiniRedisHealthIndicator`
 - [x] Phase 9: 27 tests against a real in-process MiniRedis (client, MockMvc API, server-down); retry test verified to fail with retries disabled; suite run 4 times green (verified 2026-12-22)
 - [x] Phase 9: manual check with both apps as separate processes: curl CRUD, redis-cli cross-check, MiniRedis killed (503 + health DOWN) and restarted (automatic recovery, data reloaded from AOF)
+- [x] Phase 10: baseline with redis-benchmark vs Redis 8.12.2; found hang with >64 clients
+- [x] Phase 10: virtual thread per client + `--max-clients` (default 10,000, refusal error); 1,000 clients verified
+- [x] Phase 10: JFR profiling; RespReader own buffer + allocation-free parsing; encoder writes directly to the socket buffer (no throughput gain, ~40% fewer allocations, fewer GC pauses)
+- [x] Phase 10: flush replies only when no input is buffered: pipelined throughput 2.2x, p99 0.8 -> 0.25 ms
+- [x] Phase 10: measured AOF everysec/always costs; `scripts/benchmark.sh`; `docs/performance.md` with every measured number (2026-12-22)
 
 ## Pending
 
-- [ ] Commit Phase 9 work
-- [ ] Phase 10: benchmark with redis-benchmark (and JMH where useful), profile, identify bottlenecks, document measured results
+- [ ] Commit Phase 10 work
+- [ ] Wrap-up: final README review, GitHub description, resume bullets, interview walkthrough
 
 ## Concepts learned
 
@@ -75,6 +80,7 @@ Phase 9 (Spring Boot REST API) implemented and tested. Next: Phase 10 (performan
 - Page cache vs disk, fsync and FileChannel.force, append-only logs, replay, crash repair of a torn last line, atomic rename for safe file replacement, absolute vs relative time in logs, synchronized blocks and a dedicated lock object, enums, pattern-matching switch over a sealed interface, @TempDir tests (Phase 7 lesson)
 - RESP2 framing (length-prefixed bulk strings), bytes vs characters and UTF-8 lengths, byte streams vs Readers, recursion for nested arrays, inline vs array requests, pipelining, untrusted length limits, CRLF injection, default interface methods, Locale.ROOT, round-trip tests, debugging a terminal emulation problem with expect (Phase 8 lesson)
 - Spring Boot auto-configuration and component scanning, beans and @Bean factory methods, constructor injection, @ConfigurationProperties records with validation, controller/service/client layering, @RestControllerAdvice and ProblemDetail, HTTP semantics (PUT vs POST, 404/409/502/503), Actuator health indicators, Micrometer timers, connection pooling with a Semaphore, idempotency and safe retries, volatile, @SpringBootTest + MockMvc + @DynamicPropertySource (Phase 9 lesson)
+- Throughput vs latency, pipelining, measuring with medians, Little's Law, platform vs virtual threads, slowloris-style resource exhaustion, Java Flight Recorder (hot methods, allocations, GC pauses), why CPU profiles miss I/O waits, system-call batching, fsync cost, comparing fairly with caveats (Phase 10 lesson)
 
 ## Architectural decisions
 
@@ -99,7 +105,8 @@ Phase 9 (Spring Boot REST API) implemented and tested. Next: Phase 10 (performan
 - Wire protocol is RESP2 (both array and inline requests); replies are typed `Reply` objects encoded by `RespEncoder`. The executor never sees bytes.
 - The append-only file uses the same RESP encoding as the network, like Redis.
 - `CommandExecutor.execute(String)` is kept as a test/human convenience returning a display string; the server uses `execute(List<String>)`.
-- Server flushes after every reply. Flushing only when no further input is buffered would reduce system calls under pipelining (Phase 10 idea).
+- Server uses one virtual thread per client (Phase 10; was a fixed pool of 64 platform threads, which hung with more than 64 connected clients). Connection limit `--max-clients`, default 10,000.
+- Replies are flushed only when the reader has no buffered input (Phase 10), so pipelines get one write per batch.
 - The Spring Boot app is a separate Maven project in `miniredis-rest-api/`. It depends on the server artifact only in test scope, to start a real server in integration tests. Run `mvn install` at the root before testing it.
 - The REST client implements RESP itself rather than sharing server code: the protocol is the contract.
 - Only idempotent commands are retried after connection failures; INCR is never retried.
@@ -115,9 +122,9 @@ None yet.
 
 ## Test status
 
-Server: 215 tests (197 unit/concurrency/persistence/protocol + 18 socket integration), all passing (mvn clean test, 2026-12-22).
+Server: 218 tests (198 unit/concurrency/persistence/protocol + 20 socket integration), all passing (mvn clean test, 2026-12-22).
 REST API: 27 tests, all passing (mvn test in miniredis-rest-api/, 2026-12-22).
 
 ## Next recommended task
 
-Commit, then start Phase 10: measure MiniRedis performance with redis-benchmark and find the bottlenecks.
+Commit Phase 10, then do the portfolio wrap-up.

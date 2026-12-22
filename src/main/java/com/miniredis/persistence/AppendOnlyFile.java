@@ -130,9 +130,9 @@ public final class AppendOnlyFile implements Closeable {
                 // ^ Clean end of file, exactly between two commands.
             }
             commands.add(words);
-            validEnd = bytes.length - in.available();
-            // ^ ByteArrayInputStream.available() is exactly the number of
-            //   unread bytes, so this is our current position in the file.
+            validEnd = (int) reader.position();
+            // ^ How many bytes the reader has consumed: the end of the last
+            //   complete command.
         }
         return commands;
     }

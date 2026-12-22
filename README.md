@@ -8,9 +8,10 @@ persistence and the RESP2 protocol.
 
 ## Status
 
-Phase 9 complete: a concurrent TCP server speaking RESP2, so the official `redis-cli` can connect.
-Supports strings, lists, sets and sorted sets, key expiration, and append-only-file persistence.
-A separate Spring Boot application exposes it as a REST API.
+All ten phases complete: a concurrent TCP server speaking RESP2, so the official `redis-cli` can
+connect. Supports strings, lists, sets and sorted sets, key expiration, and append-only-file
+persistence. A separate Spring Boot application exposes it as a REST API. Performance has been
+measured and tuned with `redis-benchmark` and Java Flight Recorder.
 
 ## Supported commands
 
@@ -84,6 +85,20 @@ string) replies `WRONGTYPE Operation against a key holding the wrong kind of val
   (Spring Boot)         │                                     AppendOnlyFile ◀────┘      ExpirationSweeper│
                         └────────────────────────────────────────────────────────────────────────────────┘
 ```
+
+## Performance
+
+Measured with `redis-benchmark` on an Apple M4 laptop, 50 clients, median of 3 runs, persistence off:
+
+| Workload        | requests/s | p99 latency |
+|-----------------|-----------:|------------:|
+| plain GET       | 215,750    | 0.22 ms     |
+| pipelined GET   | 2,832,861  | 0.26 ms     |
+| pipelined SET   | 2,743,484  | 0.24 ms     |
+
+Phase 10 found and fixed a hang with more than 64 clients (now virtual threads, 1,000 clients
+tested) and doubled pipelined throughput by batching reply flushes. Methodology, all measurements,
+the comparison with Redis and its caveats are in [docs/performance.md](docs/performance.md).
 
 ## Spring Boot REST API
 
@@ -171,7 +186,8 @@ INCR visits
 ```
 src/main/java/com/miniredis/   server source code
 src/test/java/com/miniredis/   JUnit 5 tests
-docs/                          design notes (protocol, persistence)
+docs/                          design notes (protocol, persistence, performance)
+scripts/benchmark.sh           reproducible redis-benchmark run (median of N)
 miniredis-rest-api/            separate Spring Boot application (own pom.xml)
 DEVELOPMENT_LOG.md             progress, decisions, next steps
 ```
@@ -194,7 +210,7 @@ DEVELOPMENT_LOG.md             progress, decisions, next steps
 This is a learning project. It implements a small subset of Redis commands and does not aim for
 Redis compatibility or production use.
 
-- Up to 64 clients are served at once; further clients wait until a worker thread frees up.
+- Up to 10,000 clients by default (`--max-clients`); one more is refused with an error.
 - Expired keys are removed on access and by a background sweep every second, so `DBSIZE` may
   briefly count a key that has just expired.
 - `DEL` on an expired-but-unpurged key returns `1`; Redis returns `0`.

@@ -1,6 +1,5 @@
 package com.miniredis.protocol;
 
-import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -23,9 +22,12 @@ import java.util.List;
  * never searches for a separator inside a value, it just reads exactly that
  * many bytes. That is why a value can contain spaces, newlines, anything.
  *
- * Works byte by byte on the given stream, so pass a BufferedInputStream for
- * network sockets: reading one byte at a time from a raw socket would make a
- * system call per byte.
+ * Buffering (Phase 10): the reader keeps its own 16 KB buffer and pulls bytes
+ * from the stream in big chunks. Profiling showed the Phase 8 version spent
+ * much of its time in BufferedInputStream.read(), which takes a lock on EVERY
+ * byte, and in creating a new ByteArrayOutputStream for every line. Now a byte
+ * read is an array access, and number lines like "$5" are parsed straight
+ * from the buffer without creating any objects.
  */
 public final class RespReader {
 
@@ -40,9 +42,36 @@ public final class RespReader {
     //   for everyone. Never trust a size that comes from the network.
 
     private final InputStream in;
+    private final byte[] buf = new byte[16 * 1024];
+    private int pos;
+    // ^ Next unread byte in buf.
+    private int limit;
+    // ^ One past the last valid byte in buf. pos == limit means "empty".
+    private long consumedBefore;
+    // ^ Bytes that were in buf before its latest refill: lets position() say
+    //   how far into the stream we are.
+    private byte[] line = new byte[256];
+    private int lineLength;
+    // ^ A reusable scratch area for the current line, grown when needed.
+    //   Reusing it instead of allocating per line is what removes most of
+    //   the garbage the profiler found.
 
     public RespReader(InputStream in) {
         this.in = in;
+    }
+
+    /**
+     * @return true if bytes are already buffered, i.e. the client has sent
+     *         more than we have processed. The server uses this to delay
+     *         flushing replies while a pipeline is still being worked through.
+     */
+    public boolean hasBufferedInput() {
+        return pos < limit;
+    }
+
+    /** @return how many bytes of the stream have been consumed so far */
+    public long position() {
+        return consumedBefore + pos;
     }
 
     // ---------- commands (what a server reads) ----------
@@ -60,17 +89,16 @@ public final class RespReader {
      * @throws ProtocolException if the bytes are not valid RESP
      */
     public List<String> readCommand() throws IOException {
-        int first = in.read();
-        // ^ InputStream.read() returns the next byte as 0..255, or -1 at the
-        //   end of the stream (the client closed the connection).
+        int first = read();
+        // ^ read() returns the next byte as 0..255, or -1 at the end of the
+        //   stream (the client closed the connection).
         if (first == -1) {
             return null;
         }
         if (first != '*') {
-            String line = readLine(first);
-            return InlineParser.tokenize(line);
+            return InlineParser.tokenize(readLine(first));
         }
-        int count = parseLength(readLine(-1), "array", MAX_ARRAY_ELEMENTS);
+        int count = readLength("array", MAX_ARRAY_ELEMENTS);
         if (count < 0) {
             throw new ProtocolException("a command must be an array of bulk strings, got a null array");
         }
@@ -97,7 +125,7 @@ public final class RespReader {
      * @return the reply, or null if the stream ended cleanly
      */
     public Reply readReply() throws IOException {
-        int type = in.read();
+        int type = read();
         if (type == -1) {
             return null;
         }
@@ -108,10 +136,10 @@ public final class RespReader {
         return switch (type) {
             case '+' -> new Reply.SimpleString(readLine(-1));
             case '-' -> new Reply.ErrorReply(readLine(-1));
-            case ':' -> new Reply.IntegerReply(parseLong(readLine(-1)));
+            case ':' -> new Reply.IntegerReply(readNumberLine());
             case '$' -> new Reply.BulkString(readBulkBody());
             case '*' -> {
-                int count = parseLength(readLine(-1), "array", MAX_ARRAY_ELEMENTS);
+                int count = readLength("array", MAX_ARRAY_ELEMENTS);
                 if (count < 0) {
                     yield Reply.NIL;
                     // ^ "yield" returns a value from a { } block inside a
@@ -133,24 +161,84 @@ public final class RespReader {
 
     /** After the '$': reads "length\r\n", then exactly that many bytes, then "\r\n". */
     private String readBulkBody() throws IOException {
-        int length = parseLength(readLine(-1), "bulk string", MAX_BULK_BYTES);
+        int length = readLength("bulk string", MAX_BULK_BYTES);
         if (length < 0) {
             return null;
             // ^ $-1 is the null bulk string.
         }
-        byte[] data = in.readNBytes(length);
-        // ^ readNBytes keeps reading until it has EXACTLY length bytes (a
-        //   network read may deliver fewer at a time) or the stream ends.
-        if (data.length < length) {
-            throw new EOFException("stream ended inside a bulk string");
+        String value;
+        if (limit - pos >= length) {
+            value = new String(buf, pos, length, StandardCharsets.UTF_8);
+            pos += length;
+            // ^ Fast path: the whole value is already in the buffer, so the
+            //   String is built straight from it. No intermediate copy.
+        } else {
+            value = new String(readSlow(length), StandardCharsets.UTF_8);
         }
         if (readByteOrEof() != '\r' || readByteOrEof() != '\n') {
             throw new ProtocolException("bulk string not followed by CRLF");
         }
-        return new String(data, StandardCharsets.UTF_8);
-        // ^ The length counted BYTES. Only now do we turn bytes into
-        //   characters. "é" is 2 bytes but 1 character, so counting characters
-        //   instead of bytes would break on any non-English text.
+        return value;
+        // ^ The length counted BYTES. Only when building the String do bytes
+        //   become characters. "é" is 2 bytes but 1 character, so counting
+        //   characters instead of bytes would break on non-English text.
+    }
+
+    /** A value larger than what is buffered: copy what we have, then keep reading. */
+    private byte[] readSlow(int length) throws IOException {
+        byte[] data = new byte[length];
+        int copied = 0;
+        while (copied < length) {
+            if (pos == limit && !fill()) {
+                throw new EOFException("stream ended inside a bulk string");
+            }
+            int chunk = Math.min(length - copied, limit - pos);
+            System.arraycopy(buf, pos, data, copied, chunk);
+            pos += chunk;
+            copied += chunk;
+        }
+        return data;
+    }
+
+    /** Reads a line holding a length, e.g. "5" after '$', and checks its range. */
+    private int readLength(String what, int max) throws IOException {
+        long value = readNumberLine();
+        if (value < -1 || value > max) {
+            throw new ProtocolException("invalid " + what + " length: " + value);
+        }
+        return (int) value;
+    }
+
+    /**
+     * Reads a line and parses it as a whole number, digit by digit, without
+     * creating a String. "-12" is: minus sign, then 1, then 12 = 1 * 10 + 2.
+     */
+    private long readNumberLine() throws IOException {
+        fillLine(-1);
+        if (lineLength == 0) {
+            throw new ProtocolException("expected a number, got an empty line");
+        }
+        int i = 0;
+        boolean negative = line[0] == '-';
+        if (negative) {
+            i = 1;
+        }
+        if (i == lineLength || lineLength - i > 18) {
+            throw new ProtocolException("expected a number, got: " + lineText());
+            // ^ More than 18 digits could overflow a long; no RESP length or
+            //   integer we accept needs that many.
+        }
+        long value = 0;
+        for (; i < lineLength; i++) {
+            int digit = line[i] - '0';
+            // ^ Characters '0'..'9' have consecutive codes, so subtracting '0'
+            //   turns the character into its digit value.
+            if (digit < 0 || digit > 9) {
+                throw new ProtocolException("expected a number, got: " + lineText());
+            }
+            value = value * 10 + digit;
+        }
+        return negative ? -value : value;
     }
 
     /**
@@ -161,25 +249,47 @@ public final class RespReader {
      * @param firstByte a byte already read that starts the line, or -1
      */
     private String readLine(int firstByte) throws IOException {
-        ByteArrayOutputStream line = new ByteArrayOutputStream();
+        fillLine(firstByte);
+        return lineText();
+    }
+
+    /** Reads one line into the reusable line buffer, without the line ending. */
+    private void fillLine(int firstByte) throws IOException {
+        lineLength = 0;
         int b = firstByte == -1 ? readByteOrEof() : firstByte;
         while (b != '\n') {
-            line.write(b);
-            if (line.size() > MAX_LINE_BYTES) {
-                throw new ProtocolException("line too long");
+            if (lineLength == line.length) {
+                if (line.length >= MAX_LINE_BYTES) {
+                    throw new ProtocolException("line too long");
+                }
+                line = java.util.Arrays.copyOf(line, Math.min(line.length * 2, MAX_LINE_BYTES));
+                // ^ Grow the scratch buffer by doubling (rare: only for long
+                //   inline commands). It then stays big for later lines.
             }
+            line[lineLength++] = (byte) b;
             b = readByteOrEof();
         }
-        byte[] bytes = line.toByteArray();
-        int length = bytes.length;
-        if (length > 0 && bytes[length - 1] == '\r') {
-            length--;
+        if (lineLength > 0 && line[lineLength - 1] == '\r') {
+            lineLength--;
         }
-        return new String(bytes, 0, length, StandardCharsets.UTF_8);
+    }
+
+    private String lineText() {
+        return new String(line, 0, lineLength, StandardCharsets.UTF_8);
+    }
+
+    /** Next byte, or -1 at end of stream. Refills the buffer when it runs empty. */
+    private int read() throws IOException {
+        if (pos == limit && !fill()) {
+            return -1;
+        }
+        return buf[pos++] & 0xFF;
+        // ^ Java bytes are signed (-128..127). "& 0xFF" turns e.g. -61 back
+        //   into 195, the unsigned value 0..255 a stream byte really has.
     }
 
     private int readByteOrEof() throws IOException {
-        int b = in.read();
+        int b = read();
         if (b == -1) {
             throw new EOFException("stream ended in the middle of a command");
             // ^ EOFException is a subclass of IOException. Ending HERE (rather
@@ -189,19 +299,17 @@ public final class RespReader {
         return b;
     }
 
-    private static int parseLength(String text, String what, int max) {
-        long value = parseLong(text);
-        if (value < -1 || value > max) {
-            throw new ProtocolException("invalid " + what + " length: " + text);
+    /** Pulls the next chunk from the stream. @return false at end of stream */
+    private boolean fill() throws IOException {
+        int n = in.read(buf, 0, buf.length);
+        // ^ ONE call that may return thousands of bytes at once (whatever has
+        //   arrived), instead of one call per byte.
+        if (n <= 0) {
+            return false;
         }
-        return (int) value;
-    }
-
-    private static long parseLong(String text) {
-        try {
-            return Long.parseLong(text);
-        } catch (NumberFormatException e) {
-            throw new ProtocolException("expected a number, got: " + text);
-        }
+        consumedBefore += limit;
+        pos = 0;
+        limit = n;
+        return true;
     }
 }

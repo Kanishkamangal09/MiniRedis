@@ -308,4 +308,47 @@ class RedisServerTest {
             // ^ The server is still healthy for everyone else.
         }
     }
+
+    // ---------- Phase 10: many connections ----------
+
+    @Test
+    void manyIdleClientsDoNotBlockAnActiveOne() throws IOException {
+        // Phase 5-9 regression: with a fixed pool of 64 threads, 64 idle
+        // connections locked everyone else out. With virtual threads, 300
+        // idle connections cost almost nothing.
+        List<TestClient> idle = new ArrayList<>();
+        try {
+            for (int i = 0; i < 300; i++) {
+                idle.add(new TestClient(server.port()));
+            }
+            try (TestClient active = new TestClient(server.port())) {
+                assertEquals("PONG", active.send("PING"));
+            }
+            assertEquals("PONG", idle.get(0).send("PING"));
+            assertEquals("PONG", idle.get(299).send("PING"));
+        } finally {
+            for (TestClient c : idle) {
+                c.close();
+            }
+        }
+    }
+
+    @Test
+    void clientBeyondLimitIsRefusedWithAnError() throws IOException {
+        RedisServer limited = new RedisServer(0, 2, new CommandExecutor(store));
+        limited.start();
+        try (TestClient a = new TestClient(limited.port());
+             TestClient b = new TestClient(limited.port())) {
+            assertEquals("PONG", a.send("PING"));
+            assertEquals("PONG", b.send("PING"));
+            // ^ Make sure both are fully registered before the third connects.
+            try (TestClient c = new TestClient(limited.port())) {
+                assertEquals(Reply.error("ERR max number of clients reached"), c.readReply());
+                assertNull(c.readReply());
+                // ^ Told why, then disconnected: no silent hanging.
+            }
+        } finally {
+            limited.stop();
+        }
+    }
 }

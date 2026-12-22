@@ -1,9 +1,8 @@
 package com.miniredis.store;
 
 import java.time.Clock;
-import java.util.HashMap;
-import java.util.Iterator;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * In-memory key-value storage engine for MiniRedis, with key expiration.
@@ -22,7 +21,11 @@ import java.util.Map;
  * Time comes from an injected {@link Clock}, so tests can move time forward
  * instantly instead of sleeping.
  *
- * NOT thread-safe yet (Phase 5).
+ * Thread safety (Phase 5): backed by a {@link ConcurrentHashMap}. Single
+ * operations (get/put/remove) are atomic by themselves. The compound
+ * operations in this class (check-then-remove, read-then-replace) use the
+ * map's atomic helpers ({@code remove(key, value)}, {@code compute}) so that
+ * two threads working on the same key can never corrupt it or lose an update.
  */
 public class MemoryStore {
 
@@ -78,7 +81,12 @@ public class MemoryStore {
         if (clock == null) {
             throw new IllegalArgumentException("clock must not be null");
         }
-        this.data = new HashMap<>();
+        this.data = new ConcurrentHashMap<>();
+        // ^ The ONE-LINE swap promised in Phase 1. Same Map interface, but
+        //   safe for many threads: internally it locks only the small part
+        //   of the table being modified, so unrelated keys never wait for
+        //   each other. A plain HashMap used from two threads at once can
+        //   silently lose entries or even loop forever.
         this.clock = clock;
     }
 
@@ -142,6 +150,37 @@ public class MemoryStore {
         return data.size();
     }
 
+    /**
+     * Atomically adds one to the integer stored at key. A missing (or expired)
+     * key is treated as 0, so the result is 1. Any existing expiry is kept.
+     *
+     * @return the new value
+     * @throws IllegalArgumentException if the current value is not an integer
+     */
+    public long increment(String key) {
+        validateKey(key);
+        long now = clock.millis();
+        Entry result = data.compute(key, (k, entry) -> {
+        // ^ compute() is like computeIfPresent but also runs when the key is
+        //   ABSENT (entry == null). The whole read-add-write happens under the
+        //   map's lock for this key, so 10 threads doing INCR 1000 times each
+        //   ALWAYS end at 10000. With get()+put() they would not: two threads
+        //   could both read 5, both write 6, and one increment is lost. That
+        //   "lost update" is the classic race condition.
+            if (entry == null || entry.isExpired(now)) {
+                return new Entry("1", Entry.NO_EXPIRY);
+            }
+            long current;
+            try {
+                current = Long.parseLong(entry.value());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("value is not an integer or out of range");
+            }
+            return new Entry(String.valueOf(current + 1), entry.expiresAtMillis());
+        });
+        return Long.parseLong(result.value());
+    }
+
     // ---------- expiration commands ----------
 
     /**
@@ -153,15 +192,18 @@ public class MemoryStore {
     public boolean expire(String key, long ttlMillis) {
         validateKey(key);
         validateTtl(ttlMillis);
-        Entry entry = liveEntry(key);
-        if (entry == null) {
-            return false;
-        }
-        data.put(key, new Entry(entry.value(), clock.millis() + ttlMillis));
-        // ^ Records are immutable, so "changing" the expiry means creating a
-        //   new Entry with the same value and a new timestamp, then replacing
-        //   the old one in the map.
-        return true;
+        long now = clock.millis();
+        Entry updated = data.computeIfPresent(key, (k, entry) ->
+                entry.isExpired(now) ? null : new Entry(entry.value(), now + ttlMillis));
+        // ^ A RACE we must avoid: "read the entry, then put a new one" is two
+        //   steps. Between them another thread could DEL the key, and our put
+        //   would resurrect it. computeIfPresent does read-and-replace as ONE
+        //   atomic step: the map locks that key, runs our lambda with the
+        //   current entry, and stores whatever the lambda returns. Returning
+        //   null REMOVES the key, which is how we also clean up an expired
+        //   entry here. If the key is absent the lambda never runs and null
+        //   is returned.
+        return updated != null;
     }
 
     /**
@@ -191,14 +233,16 @@ public class MemoryStore {
     public int purgeExpired() {
         long now = clock.millis();
         int removed = 0;
-        Iterator<Map.Entry<String, Entry>> it = data.entrySet().iterator();
-        // ^ You cannot call data.remove() inside a for-each loop over the same
-        //   map: Java throws ConcurrentModificationException. The safe way to
-        //   delete while walking a collection is an explicit Iterator and its
-        //   own remove() method. entrySet() gives key+value pairs together.
-        while (it.hasNext()) {
-            if (it.next().getValue().isExpired(now)) {
-                it.remove();
+        for (Map.Entry<String, Entry> e : data.entrySet()) {
+        // ^ Unlike HashMap, a ConcurrentHashMap may be modified while being
+        //   iterated: no ConcurrentModificationException. The iteration is
+        //   "weakly consistent": it sees a snapshot-ish view and may or may
+        //   not see entries added during the walk, which is fine for cleanup.
+            if (e.getValue().isExpired(now) && data.remove(e.getKey(), e.getValue())) {
+            // ^ remove(key, value) removes ONLY if the key still maps to that
+            //   exact entry. If another thread SET a fresh value for this key
+            //   a microsecond ago, the fresh value survives. A plain
+            //   remove(key) would have deleted the new value by mistake.
                 removed++;
             }
         }
@@ -218,7 +262,9 @@ public class MemoryStore {
             return null;
         }
         if (entry.isExpired(clock.millis())) {
-            data.remove(key);
+            data.remove(key, entry);
+            // ^ Conditional remove again: only delete the expired entry we
+            //   saw, never a newer one that another thread may have just set.
             return null;
         }
         return entry;

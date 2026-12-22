@@ -62,6 +62,7 @@ public class CommandExecutor {
             case "DBSIZE" -> dbsize(command);
             case "EXPIRE" -> expire(command);
             case "TTL" -> ttl(command);
+            case "INCR" -> incr(command);
             default -> throw new CommandException(
                     "unknown command '" + command.name() + "'");
         };
@@ -92,6 +93,18 @@ public class CommandExecutor {
             return "OK";
         }
         throw new CommandException("syntax error, expected: SET key value [EX seconds]");
+    }
+
+    private String incr(Command command) {
+        requireArgs(command, 1);
+        try {
+            return String.valueOf(store.increment(command.args().get(0)));
+        } catch (IllegalArgumentException e) {
+            throw new CommandException(e.getMessage());
+            // ^ The store reports "not an integer" as IllegalArgumentException
+            //   (it knows nothing about client replies). We translate it into
+            //   a CommandException so it becomes a normal ERR reply.
+        }
     }
 
     private String expire(Command command) {

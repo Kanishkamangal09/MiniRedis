@@ -13,6 +13,13 @@ import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -56,6 +63,9 @@ class RedisServerTest {
 
         TestClient(int port) throws IOException {
             socket = new Socket("localhost", port);
+            socket.setSoTimeout(5_000);
+            // ^ If the server never replies, readLine() throws after 5 s
+            //   instead of hanging the whole test run forever.
             // ^ The CLIENT side of a connection. "localhost" = this machine.
             //   This call performs the TCP handshake with our ServerSocket.
             in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
@@ -125,6 +135,59 @@ class RedisServerTest {
             assertEquals("yes", second.send("GET shared"));
             // ^ Both clients hit the same store: state outlives a connection.
         }
+    }
+
+    // ---------- Phase 5: concurrency ----------
+
+    @Test
+    void twoClientsAreServedAtTheSameTime() throws IOException {
+        try (TestClient first = new TestClient(server.port());
+             TestClient second = new TestClient(server.port())) {
+            // "first" stays connected and idle. In Phase 3 this test would
+            // hang here: the acceptor was busy with "first".
+            assertEquals("PONG", second.send("PING"));
+            assertEquals("PONG", first.send("PING"));
+        }
+    }
+
+    @Test
+    void manyClientsIncrementingConcurrentlyLoseNothing() throws Exception {
+        int clients = 20;
+        int perClient = 200;
+        ExecutorService pool = Executors.newFixedThreadPool(clients);
+        CountDownLatch startGun = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>();
+        for (int i = 0; i < clients; i++) {
+            futures.add(pool.submit(() -> {
+                try (TestClient c = new TestClient(server.port())) {
+                    startGun.await();
+                    for (int j = 0; j < perClient; j++) {
+                        c.send("INCR hits");
+                    }
+                }
+                return null;
+            }));
+        }
+        startGun.countDown();
+        for (Future<?> f : futures) {
+            f.get(30, TimeUnit.SECONDS);
+        }
+        pool.shutdown();
+        try (TestClient c = new TestClient(server.port())) {
+            assertEquals(String.valueOf(clients * perClient), c.send("GET hits"));
+            // ^ 20 clients x 200 INCR over real sockets = exactly 4000.
+        }
+    }
+
+    @Test
+    void stopDisconnectsIdleClients() throws IOException {
+        TestClient idle = new TestClient(server.port());
+        assertEquals("PONG", idle.send("PING"));
+        server.stop();
+        assertNull(idle.in.readLine());
+        // ^ The server closed our socket during stop(); we read end-of-stream.
+        idle.close();
+        assertEquals(0, server.connectedClients());
     }
 
     @Test

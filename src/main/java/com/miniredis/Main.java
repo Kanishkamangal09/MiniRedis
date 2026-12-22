@@ -2,6 +2,7 @@ package com.miniredis;
 
 import com.miniredis.command.CommandExecutor;
 import com.miniredis.server.RedisServer;
+import com.miniredis.store.ExpirationSweeper;
 import com.miniredis.store.MemoryStore;
 
 import java.io.IOException;
@@ -31,12 +32,18 @@ public final class Main {
         MemoryStore store = new MemoryStore();
         CommandExecutor executor = new CommandExecutor(store);
         RedisServer server = new RedisServer(port, executor);
+        ExpirationSweeper sweeper = new ExpirationSweeper(store, 1_000);
+        // ^ Active expiration every second, like Redis's background cleanup.
 
-        Runtime.getRuntime().addShutdownHook(new Thread(server::stop, "miniredis-shutdown"));
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            server.stop();
+            sweeper.stop();
+        }, "miniredis-shutdown"));
         // ^ A shutdown hook runs when the JVM is asked to exit, e.g. Ctrl+C in
         //   the terminal. We use it to close the port cleanly instead of just
         //   dying. (Phase 7 will also flush data to disk here.)
 
+        sweeper.start();
         server.start();
         server.awaitShutdown();
         // ^ Without this, main() would return immediately and... actually the

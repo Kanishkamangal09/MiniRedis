@@ -137,6 +137,36 @@ class CommandExecutorTest {
         assertTrue(executor.execute("SET k v EX").startsWith("ERR"));
     }
 
+    // ---------- INCR ----------
+
+    @Test
+    void incrStartsAtOneAndCountsUp() {
+        assertEquals("1", executor.execute("INCR n"));
+        assertEquals("2", executor.execute("INCR n"));
+        assertEquals("2", executor.execute("GET n"));
+    }
+
+    @Test
+    void incrOnExistingNumberContinuesFromIt() {
+        executor.execute("SET n 41");
+        assertEquals("42", executor.execute("INCR n"));
+    }
+
+    @Test
+    void incrOnNonIntegerRepliesErr() {
+        executor.execute("SET n hello");
+        assertTrue(executor.execute("INCR n").startsWith("ERR"));
+        assertEquals("hello", executor.execute("GET n"));
+        // ^ A failed INCR must not damage the existing value.
+    }
+
+    @Test
+    void incrKeepsExistingExpiry() {
+        executor.execute("SET n 1 EX 10");
+        executor.execute("INCR n");
+        assertEquals("10", executor.execute("TTL n"));
+    }
+
     // ---------- error paths: must REPLY with ERR, never throw ----------
 
     @Test

@@ -9,8 +9,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -73,6 +75,43 @@ class MemoryStoreConcurrencyTest {
             }
         });
         assertEquals(THREADS * OPS_PER_THREAD, store.size());
+    }
+
+    @Test
+    void concurrentPushesToOneListLoseNothing() throws Exception {
+        MemoryStore store = new MemoryStore();
+        runInParallel(() -> {
+            for (int i = 0; i < OPS_PER_THREAD; i++) {
+                store.modify("queue", ListValue.class, ListValue::new,
+                        list -> list.pushLeft(List.of("x")));
+            }
+        });
+        int length = store.read("queue", ListValue.class, ListValue::new, ListValue::size);
+        assertEquals(THREADS * OPS_PER_THREAD, length);
+    }
+
+    @Test
+    void pushThenPopNeverFindsTheListEmpty() throws Exception {
+        // Each thread pushes one element, then pops one. A thread only pops
+        // AFTER its own push, so the list always holds at least one element
+        // whenever anyone pops. If a push could be lost (pushed into a list
+        // that another thread was deleting), some pop would find nothing.
+        MemoryStore store = new MemoryStore();
+        AtomicInteger emptyPops = new AtomicInteger();
+        runInParallel(() -> {
+            for (int i = 0; i < OPS_PER_THREAD; i++) {
+                store.modify("q", ListValue.class, ListValue::new,
+                        list -> list.pushRight(List.of("x")));
+                String popped = store.modify("q", ListValue.class, ListValue::new, ListValue::popLeft);
+                if (popped == null) {
+                    emptyPops.incrementAndGet();
+                }
+            }
+        });
+        assertEquals(0, emptyPops.get());
+        assertFalse(store.exists("q"));
+        // ^ Every push was matched by a pop, so the list emptied and the key
+        //   was deleted.
     }
 
     @Test

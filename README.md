@@ -8,24 +8,78 @@ persistence and the RESP2 protocol.
 
 ## Status
 
-Phase 5 complete: concurrent TCP server (thread pool, thread-safe store) with key expiration and background cleanup.
+Phase 6 complete: concurrent TCP server with strings, lists, sets and sorted sets, key expiration and background cleanup.
 
 ## Supported commands
 
-| Command           | Reply                              |
-|-------------------|------------------------------------|
-| `PING`            | `PONG`                             |
-| `SET key value [EX seconds]` | `OK`                    |
-| `GET key`         | the value, or `(nil)`              |
-| `DEL key`         | `1` if removed, `0` if missing     |
-| `EXISTS key`      | `1` or `0`                         |
-| `EXPIRE key seconds` | `1` if set, `0` if no such key  |
-| `TTL key`         | seconds left, `-1` no expiry, `-2` no key |
-| `INCR key`        | the new integer (missing key starts at 0) |
-| `DBSIZE`          | number of keys                     |
-| `QUIT`            | `BYE`, then the connection closes  |
+27 commands across four data types. Command names are case-insensitive.
 
-Command names are case-insensitive. Errors are replied as `ERR <message>`.
+**Generic** (any key type)
+
+| Command              | Reply                                      |
+|----------------------|--------------------------------------------|
+| `PING`               | `PONG`                                     |
+| `DEL key`            | `1` if removed, `0` if missing             |
+| `EXISTS key`         | `1` or `0`                                 |
+| `EXPIRE key seconds` | `1` if set, `0` if no such key             |
+| `TTL key`            | seconds left, `-1` no expiry, `-2` no key  |
+| `TYPE key`           | `string`, `list`, `set`, `zset` or `none`  |
+| `DBSIZE`             | number of keys                             |
+| `QUIT`               | `BYE`, then the connection closes          |
+
+**Strings**
+
+| Command                      | Reply                                     |
+|------------------------------|-------------------------------------------|
+| `SET key value [EX seconds]` | `OK`                                      |
+| `GET key`                    | the value, or `(nil)`                     |
+| `INCR key`                   | the new integer (missing key starts at 0) |
+
+**Lists**
+
+| Command                        | Reply                             |
+|--------------------------------|-----------------------------------|
+| `LPUSH key value [value ...]`  | new length                        |
+| `RPUSH key value [value ...]`  | new length                        |
+| `LPOP key` / `RPOP key`        | removed element, or `(nil)`       |
+| `LLEN key`                     | length                            |
+| `LRANGE key start stop`        | elements, negative indexes count from the end |
+
+**Sets**
+
+| Command                       | Reply                             |
+|-------------------------------|-----------------------------------|
+| `SADD key member [member ...]`| number of new members             |
+| `SREM key member [member ...]`| number removed                    |
+| `SISMEMBER key member`        | `1` or `0`                        |
+| `SMEMBERS key`                | all members, unordered            |
+| `SCARD key`                   | number of members                 |
+
+**Sorted sets**
+
+| Command                                    | Reply                                |
+|--------------------------------------------|--------------------------------------|
+| `ZADD key score member [score member ...]` | number of new members                |
+| `ZREM key member [member ...]`             | number removed                       |
+| `ZRANGE key start stop [WITHSCORES]`       | members by ascending score           |
+| `ZRANK key member`                         | 0-based position, or `(nil)`         |
+| `ZSCORE key member`                        | the score, or `(nil)`                |
+| `ZCARD key`                                | number of members                    |
+
+Errors are replied as `ERR <message>`. Using a key as the wrong type (for example `LPUSH` on a
+string) replies `WRONGTYPE Operation against a key holding the wrong kind of value`. Multi-value
+replies are printed on one line separated by spaces; an empty result is `(empty array)`.
+
+## Data structures
+
+| Type        | Backing structure                 | Key operations                           |
+|-------------|-----------------------------------|------------------------------------------|
+| string      | immutable `String`                | get/set O(1)                             |
+| list        | `ArrayDeque`                      | push/pop either end O(1), range O(stop)  |
+| set         | `HashSet`                         | add/remove/contains O(1) average         |
+| sorted set  | `HashMap` + `TreeSet` (red-black) | add/remove O(log n), score O(1), rank O(n) |
+
+Empty lists, sets and sorted sets are deleted automatically, as in Redis.
 
 ## Requirements
 
@@ -94,3 +148,8 @@ Redis compatibility or production use.
   briefly count a key that has just expired.
 - `DEL` on an expired-but-unpurged key returns `1`; Redis returns `0`.
 - Only `EX` (seconds) is supported on `SET`; no `PX`, `NX` or `XX`.
+- `DEL` takes a single key.
+- `ZRANK` is O(n): Java's `TreeSet` does not track subtree sizes. Redis uses a skip list that
+  gives O(log n).
+- Values cannot contain spaces in the text protocol, and `(nil)` / `(empty array)` replies are
+  indistinguishable from values with that exact text. RESP2 (Phase 8) removes both limits.

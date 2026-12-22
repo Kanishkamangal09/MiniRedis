@@ -2,7 +2,7 @@
 
 ## Current phase
 
-Phase 5 (concurrency) implemented and tested. Next: Phase 6 (lists, sets, sorted sets).
+Phase 6 (lists, sets, sorted sets) implemented and tested. Next: Phase 7 (persistence).
 
 ## Environment (verified 2026-11-19)
 
@@ -33,11 +33,17 @@ Phase 5 (concurrency) implemented and tested. Next: Phase 6 (lists, sets, sorted
 - [x] Phase 5: `ExpirationSweeper` runs `purgeExpired()` every second on a daemon scheduled thread
 - [x] Phase 5: 13 new tests incl. 10 threads x 1000 INCR on the store and 20 socket clients x 200 INCR over TCP; suite run 6 times, all green (verified 2026-12-22)
 - [x] Demonstrated the race: a get-then-set INCR under the same test ended at 1364 instead of 10000
+- [x] Phase 6: sealed `RedisValue` with `StringValue`, `ListValue` (ArrayDeque), `SetValue` (HashSet), `SortedSetValue` (HashMap + TreeSet); shared `IndexRange`
+- [x] Phase 6: store type checks (`WrongTypeException`), `type`, generic `read` / `modify`; empty collections deleted automatically
+- [x] Phase 6: command layer split into `GenericCommands`, `StringCommands`, `ListCommands`, `SetCommands`, `SortedSetCommands` behind a `CommandHandler` lookup table; shared `Args` and `Replies`
+- [x] Phase 6: 16 new commands (LPUSH RPUSH LPOP RPOP LLEN LRANGE SADD SREM SISMEMBER SMEMBERS SCARD ZADD ZREM ZRANGE ZRANK ZSCORE ZCARD, TYPE); 27 total
+- [x] Phase 6: 58 new tests; all 79 earlier tests passed unchanged after the refactor; suite run 6 times green; netcat demo of every type (verified 2026-12-22)
+- [x] Demonstrated the lost-write race: doing the change outside `compute()` made 105-351 pops find an empty list
 
 ## Pending
 
-- [ ] Commit Phase 5 work
-- [ ] Phase 6: value types beyond strings (lists, sets, sorted sets) and WRONGTYPE errors
+- [ ] Commit Phase 6 work
+- [ ] Phase 7: persistence (snapshot and/or append-only log) and recovery on startup
 
 ## Concepts learned
 
@@ -48,6 +54,7 @@ Phase 5 (concurrency) implemented and tested. Next: Phase 6 (lists, sets, sorted
 - TCP, ports, ServerSocket/Socket, InputStream/OutputStream, Reader/Writer layering, try-with-resources, checked exceptions, flush, a first background Thread, shutdown hooks (Phase 3 lesson)
 - Absolute expiry timestamps vs relative TTL, lazy vs active expiration, java.time.Clock injection and test doubles, constructor chaining, nested records, Iterator.remove, Long.parseLong and NumberFormatException, integer rounding (Phase 4 lesson)
 - Threads vs thread pools, ExecutorService, ScheduledExecutorService, daemon threads, race conditions and lost updates, ConcurrentHashMap and its atomic compute methods, conditional remove, AtomicInteger, CountDownLatch and Future in tests, shutting down threads blocked on socket reads (Phase 5 lesson)
+- Sealed interfaces, ArrayDeque vs ArrayList, HashSet, TreeSet and Comparator chains, red-black tree complexity, generic methods with Class<T> tokens, Supplier/Function functional interfaces, synchronized methods and object monitors, two-level locking, replacing a switch with a handler map, generic type inference errors, validate-everything-first for all-or-nothing commands (Phase 6 lesson)
 
 ## Architectural decisions
 
@@ -65,6 +72,11 @@ Phase 5 (concurrency) implemented and tested. Next: Phase 6 (lists, sets, sorted
 - Every compound store operation is a single atomic map call (`compute`, `computeIfPresent`, `remove(key, value)`), so no explicit locks are needed yet. Revisit if a command must touch several keys atomically.
 - Active expiration runs in `ExpirationSweeper`, separate from both server and store, every 1 s.
 - Server shutdown closes client sockets explicitly, because threads blocked in `readLine()` ignore interruption.
+- Each key holds one `RedisValue` (sealed: string, list, set, zset). Type checks happen in exactly one place, `MemoryStore.as()`.
+- Collection changes go through `MemoryStore.modify`, which runs the change inside `ConcurrentHashMap.compute` so create-if-missing, change, and delete-if-empty are one atomic step. Collection classes also use `synchronized` methods so readers never see a half-made change.
+- Missing keys are handled by running the operation on a fresh empty value, which gives Redis's "missing key = empty collection" answers without special cases.
+- Commands are grouped per data type and registered in a name-to-handler map; duplicate names fail at startup. All reply formatting lives in `Replies` to prepare for RESP2.
+- Multi-value replies are space-separated on one line (text protocol limitation until Phase 8).
 - Replies are plain Strings for now. A `Reply` type may be introduced in Phase 8 when RESP2 needs typed replies (integer vs bulk string).
 
 ## Known bugs
@@ -73,8 +85,8 @@ None yet.
 
 ## Test status
 
-79 tests (67 unit/concurrency + 12 socket integration), all passing (mvn clean test, 2026-12-22).
+137 tests (125 unit/concurrency + 12 socket integration), all passing (mvn clean test, 2026-12-22).
 
 ## Next recommended task
 
-Commit, then start Phase 6: lists, sets and sorted sets.
+Commit, then start Phase 7: persistence, so data survives a restart.

@@ -1,185 +1,98 @@
 package com.miniredis.command;
+
 import com.miniredis.store.MemoryStore;
+import com.miniredis.store.WrongTypeException;
+
+import java.util.HashMap;
+import java.util.Map;
+
+/**
+ * Executes client commands against a {@link MemoryStore} and produces the
+ * reply text.
+ *
+ * Design (Phase 6): with 27 commands, one big switch statement became too
+ * long. Commands now live in one class per data type:
+ * <pre>
+ *   GenericCommands     PING DEL EXISTS EXPIRE TTL TYPE DBSIZE
+ *   StringCommands      SET GET INCR
+ *   ListCommands        LPUSH RPUSH LPOP RPOP LLEN LRANGE
+ *   SetCommands         SADD SREM SISMEMBER SMEMBERS SCARD
+ *   SortedSetCommands   ZADD ZREM ZRANGE ZRANK ZSCORE ZCARD
+ * </pre>
+ * Each group hands over a map of "command name to handler". This executor
+ * merges them into one lookup table and only does three things: look up the
+ * handler, run it, and turn errors into replies.
+ *
+ * Replies: see {@link Replies}. Errors are "ERR message", or
+ * "WRONGTYPE message" when a key holds a different type of value.
+ */
 public class CommandExecutor {
-    private final MemoryStore store;
-    // ^ The executor does not CREATE the store, it is GIVEN one. This is called
-    //   dependency injection (the simple, manual kind). Benefits:
-    //     - tests can hand in a fresh store and inspect it afterwards
-    //     - the server will create ONE store and share it with every client
-    //   If the executor did "new MemoryStore()" itself, neither would be possible.
+
+    private final Map<String, CommandHandler> handlers = new HashMap<>();
+    // ^ Filled once in the constructor and never changed again, so many
+    //   threads may read it at the same time safely. A HashMap is only unsafe
+    //   when someone WRITES to it while others use it.
 
     /**
-     * @param store the storage engine this executor operates on, must not be null
+     * @param store the storage engine every command operates on, must not be null
      */
     public CommandExecutor(MemoryStore store) {
         if (store == null) {
             throw new IllegalArgumentException("store must not be null");
         }
-        this.store = store;
+        register(new GenericCommands(store).handlers());
+        register(new StringCommands(store).handlers());
+        register(new ListCommands(store).handlers());
+        register(new SetCommands(store).handlers());
+        register(new SortedSetCommands(store).handlers());
+        // ^ Adding a new data type later = write a new group class and add
+        //   one line here. Nothing else in this class changes.
     }
 
     /**
-     * Parses and executes one raw line of client input.
-     *
-     * Never throws for bad client input: errors become "ERR ..." replies so the
-     * connection stays alive. This is the single entry point the server will call.
+     * Parses and executes one raw line of client input. Never throws for bad
+     * client input: errors become replies, so the connection stays alive.
      *
      * @param line raw text from the client
      * @return the reply text (without a trailing newline)
      */
     public String execute(String line) {
         try {
-            Command command = CommandParser.parse(line);
-            return execute(command);
+            return execute(CommandParser.parse(line));
         } catch (CommandException e) {
-        // ^ try/catch: if ANY line inside the try block throws a
-        //   CommandException, execution jumps here with the exception in "e".
-        //   We catch ONLY CommandException on purpose. A NullPointerException
-        //   or similar would mean a bug in our code, and we want that to be
-        //   loud, not quietly converted to a client error.
             return "ERR " + e.getMessage();
+        } catch (WrongTypeException e) {
+            return "WRONGTYPE " + e.getMessage();
+            // ^ A separate catch block for a separate kind of client mistake.
+            //   Anything else (NullPointerException etc.) is a bug in our code
+            //   and is deliberately NOT caught here.
         }
     }
 
     /**
      * Executes an already-parsed command.
      *
-     * @param command the command
-     * @return the reply text
      * @throws CommandException if the command is unknown or has wrong arguments
+     * @throws WrongTypeException if a key holds the wrong type of value
      */
     public String execute(Command command) {
-        return switch (command.name()) {
-        // ^ A SWITCH EXPRESSION (Java 14+). It compares command.name() against
-        //   each "case" label and the whole switch EVALUATES to a value, which
-        //   we return. Unlike the old switch statement there is no fall-through
-        //   and no "break" needed: each arrow -> gives exactly one result.
-            case "PING" -> ping(command);
-            case "SET" -> set(command);
-            case "GET" -> get(command);
-            case "DEL" -> del(command);
-            case "EXISTS" -> exists(command);
-            case "DBSIZE" -> dbsize(command);
-            case "EXPIRE" -> expire(command);
-            case "TTL" -> ttl(command);
-            case "INCR" -> incr(command);
-            default -> throw new CommandException(
-                    "unknown command '" + command.name() + "'");
-        };
-    }
-
-    // ---------- one private method per command ----------
-    // Each one does three things: check argument count, call the store,
-    // format the reply. Keeping them separate keeps execute(Command) readable
-    // and means adding a command later is "add a case, add a method".
-
-    private String ping(Command command) {
-        requireArgs(command, 0);
-        return "PONG";
-    }
-
-    private String set(Command command) {
-        // Two accepted shapes: "SET key value" and "SET key value EX seconds".
-        if (command.argCount() == 2) {
-            store.set(command.args().get(0), command.args().get(1));
-            return "OK";
+        CommandHandler handler = handlers.get(command.name());
+        // ^ One HashMap lookup, O(1), replaces the old switch statement.
+        if (handler == null) {
+            throw new CommandException("unknown command '" + command.name() + "'");
         }
-        if (command.argCount() == 4 && command.args().get(2).equalsIgnoreCase("EX")) {
-            long seconds = parsePositiveLong(command.args().get(3));
-            store.set(command.args().get(0), command.args().get(1), seconds * 1000);
-            // ^ The client speaks seconds (like Redis); the store speaks
-            //   milliseconds. The conversion lives here, at the boundary,
-            //   so the store never has to know about the command syntax.
-            return "OK";
-        }
-        throw new CommandException("syntax error, expected: SET key value [EX seconds]");
+        return handler.handle(command);
     }
 
-    private String incr(Command command) {
-        requireArgs(command, 1);
-        try {
-            return String.valueOf(store.increment(command.args().get(0)));
-        } catch (IllegalArgumentException e) {
-            throw new CommandException(e.getMessage());
-            // ^ The store reports "not an integer" as IllegalArgumentException
-            //   (it knows nothing about client replies). We translate it into
-            //   a CommandException so it becomes a normal ERR reply.
-        }
-    }
-
-    private String expire(Command command) {
-        requireArgs(command, 2);
-        long seconds = parsePositiveLong(command.args().get(1));
-        return store.expire(command.args().get(0), seconds * 1000) ? "1" : "0";
-    }
-
-    private String ttl(Command command) {
-        requireArgs(command, 1);
-        long millis = store.ttlMillis(command.args().get(0));
-        if (millis < 0) {
-            return String.valueOf(millis);
-            // ^ -1 and -2 are special markers, pass them through unchanged.
-        }
-        return String.valueOf((millis + 999) / 1000);
-        // ^ Round UP to whole seconds: 1 ms left is reported as 1, not 0.
-        //   Integer division truncates, so we add 999 first. Reporting 0 for
-        //   a key that still exists would confuse clients.
-    }
-
-    private String get(Command command) {
-        requireArgs(command, 1);
-        String value = store.get(command.args().get(0));
-        return value == null ? "(nil)" : value;
-    }
-
-    private String del(Command command) {
-        requireArgs(command, 1);
-        boolean removed = store.delete(command.args().get(0));
-        return removed ? "1" : "0";
-    }
-
-    private String exists(Command command) {
-        requireArgs(command, 1);
-        return store.exists(command.args().get(0)) ? "1" : "0";
-    }
-
-    private String dbsize(Command command) {
-        requireArgs(command, 0);
-        return String.valueOf(store.size());
-        // ^ store.size() is an int; the reply must be a String.
-        //   String.valueOf(42) gives "42". ("" + store.size() also works but
-        //   valueOf states the intent: convert this number to text.)
-    }
-
-    /**
-     * Parses a client-supplied integer that must be > 0 (a TTL in seconds).
-     */
-    private static long parsePositiveLong(String text) {
-        long value;
-        try {
-            value = Long.parseLong(text);
-        } catch (NumberFormatException e) {
-        // ^ parseLong throws this on anything that is not a whole number.
-        //   We translate it into OUR exception type so the client gets a tidy
-        //   "ERR ..." reply instead of a Java class name.
-            throw new CommandException("value is not an integer or out of range");
-        }
-        if (value <= 0) {
-            throw new CommandException("invalid expire time, must be > 0");
-        }
-        return value;
-    }
-
-    /**
-     * Fails with a CommandException unless the command has exactly
-     * {@code expected} arguments. Shared by every command so the error
-     * message is consistent.
-     */
-    private static void requireArgs(Command command, int expected) {
-        if (command.argCount() != expected) {
-            throw new CommandException(
-                    "wrong number of arguments for '" + command.name()
-                    + "' (expected " + expected + ", got " + command.argCount() + ")");
+    private void register(Map<String, CommandHandler> group) {
+        for (Map.Entry<String, CommandHandler> e : group.entrySet()) {
+            if (handlers.putIfAbsent(e.getKey(), e.getValue()) != null) {
+            // ^ putIfAbsent only stores if the name is not taken yet, and
+            //   returns the existing handler if it was. Two groups claiming
+            //   the same command name is a programming mistake, so fail loudly
+            //   at startup instead of silently letting one win.
+                throw new IllegalStateException("command registered twice: " + e.getKey());
+            }
         }
     }
 }

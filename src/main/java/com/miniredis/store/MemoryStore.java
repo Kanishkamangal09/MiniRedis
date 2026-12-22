@@ -3,6 +3,8 @@ package com.miniredis.store;
 import java.time.Clock;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * In-memory key-value storage engine for MiniRedis, with key expiration.
@@ -26,6 +28,17 @@ import java.util.concurrent.ConcurrentHashMap;
  * operations in this class (check-then-remove, read-then-replace) use the
  * map's atomic helpers ({@code remove(key, value)}, {@code compute}) so that
  * two threads working on the same key can never corrupt it or lose an update.
+ *
+ * Value types (Phase 6): a key holds one {@link RedisValue}: a string, list,
+ * set or sorted set. Using a key as the wrong type throws
+ * {@link WrongTypeException}. Collections are changed through
+ * {@link #modify} and read through {@link #read}. Two locks protect them:
+ * <ol>
+ *   <li>The MAP lock (inside {@code compute}) makes "create the key if
+ *       missing, change it, delete it if now empty" one atomic step.</li>
+ *   <li>The VALUE lock ({@code synchronized} methods on ListValue etc.) stops
+ *       a reader from seeing a collection in the middle of a change.</li>
+ * </ol>
  */
 public class MemoryStore {
 
@@ -37,10 +50,10 @@ public class MemoryStore {
     /**
      * One stored value plus its expiry.
      *
-     * @param value         the stored string
+     * @param value           the stored value (string, list, set or sorted set)
      * @param expiresAtMillis absolute time in epoch milliseconds, or NO_EXPIRY
      */
-    private record Entry(String value, long expiresAtMillis) {
+    private record Entry(RedisValue value, long expiresAtMillis) {
     // ^ A private record nested inside the class: a tiny data holder nobody
     //   outside needs to know about. The map now stores Entry objects instead
     //   of bare Strings, because each value needs a second piece of data (the
@@ -99,7 +112,9 @@ public class MemoryStore {
     public void set(String key, String value) {
         validateKey(key);
         validateValue(value);
-        data.put(key, new Entry(value, Entry.NO_EXPIRY));
+        data.put(key, new Entry(new StringValue(value), Entry.NO_EXPIRY));
+        // ^ SET replaces whatever was there, even a list or a set, exactly
+        //   like Redis. Only commands that MODIFY an existing value check types.
     }
 
     /**
@@ -115,18 +130,19 @@ public class MemoryStore {
         validateKey(key);
         validateValue(value);
         validateTtl(ttlMillis);
-        data.put(key, new Entry(value, clock.millis() + ttlMillis));
+        data.put(key, new Entry(new StringValue(value), clock.millis() + ttlMillis));
         // ^ clock.millis() = milliseconds since 1 Jan 1970 (the "epoch"),
         //   a long. Adding the TTL gives the expiry moment.
     }
 
     /**
      * @return the value, or null if the key is missing OR has expired
+     * @throws WrongTypeException if the key holds a list, set or sorted set
      */
     public String get(String key) {
         validateKey(key);
         Entry entry = liveEntry(key);
-        return entry == null ? null : entry.value();
+        return entry == null ? null : as(StringValue.class, entry.value()).value();
     }
 
     public boolean delete(String key) {
@@ -156,6 +172,7 @@ public class MemoryStore {
      *
      * @return the new value
      * @throws IllegalArgumentException if the current value is not an integer
+     * @throws WrongTypeException if the key holds a non-string type
      */
     public long increment(String key) {
         validateKey(key);
@@ -168,17 +185,126 @@ public class MemoryStore {
         //   could both read 5, both write 6, and one increment is lost. That
         //   "lost update" is the classic race condition.
             if (entry == null || entry.isExpired(now)) {
-                return new Entry("1", Entry.NO_EXPIRY);
+                return new Entry(new StringValue("1"), Entry.NO_EXPIRY);
             }
             long current;
             try {
-                current = Long.parseLong(entry.value());
+                current = Long.parseLong(as(StringValue.class, entry.value()).value());
             } catch (NumberFormatException e) {
                 throw new IllegalArgumentException("value is not an integer or out of range");
             }
-            return new Entry(String.valueOf(current + 1), entry.expiresAtMillis());
+            return new Entry(new StringValue(String.valueOf(current + 1)), entry.expiresAtMillis());
         });
-        return Long.parseLong(result.value());
+        return Long.parseLong(((StringValue) result.value()).value());
+        // ^ A plain cast is safe here: the lambda above only ever stores a
+        //   StringValue, or throws.
+    }
+
+    // ---------- value types (Phase 6) ----------
+
+    /**
+     * @return "string", "list", "set", "zset", or "none" if the key does not exist
+     */
+    public String type(String key) {
+        validateKey(key);
+        Entry entry = liveEntry(key);
+        return entry == null ? "none" : entry.value().typeName();
+    }
+
+    /**
+     * Reads a collection without changing it.
+     *
+     * If the key does not exist, {@code reader} runs on a fresh EMPTY value
+     * from {@code emptyValue}. That way every command gets the right "missing
+     * key" answer for free: LLEN on a missing key is 0, LRANGE is an empty
+     * list, SISMEMBER is false. Redis behaves exactly like this.
+     *
+     * <p>Example: {@code store.read("queue", ListValue.class, ListValue::new, ListValue::size)}
+     *
+     * @param type       which value class the key must hold
+     * @param emptyValue creates an empty value, used when the key is missing
+     * @param reader     the question to ask the value
+     * @param <T>        the value type, e.g. ListValue
+     * @param <R>        what the reader returns, e.g. Integer
+     * @throws WrongTypeException if the key holds a different type
+     */
+    public <T extends RedisValue, R> R read(String key, Class<T> type,
+                                            Supplier<T> emptyValue, Function<T, R> reader) {
+    // ^ This method has TWO type parameters, declared in <...> before the
+    //   return type:
+    //     T extends RedisValue  - T can be any of our value classes
+    //     R                     - the result type, anything at all
+    //   Class<T> is a runtime "type token": ListValue.class is an object that
+    //   represents the ListValue class itself. We need it because generic
+    //   types are erased at runtime (Java forgets what T was), so we cannot
+    //   write "instanceof T". type.isInstance(x) does the check instead.
+    //
+    //   Supplier<T> and Function<T, R> are standard FUNCTIONAL INTERFACES
+    //   from java.util.function:
+    //     Supplier<T>     no input, produces a T        e.g. ListValue::new
+    //     Function<T, R>  takes a T, produces an R      e.g. ListValue::size
+    //   They are what let callers pass "a piece of code" as an argument.
+        validateKey(key);
+        Entry entry = liveEntry(key);
+        T value = entry == null ? emptyValue.get() : as(type, entry.value());
+        return reader.apply(value);
+        // ^ reader runs OUTSIDE the map lock. That is safe because every
+        //   method on the value classes is synchronized.
+    }
+
+    /**
+     * Changes a collection atomically, creating the key if it is missing and
+     * deleting it if the change leaves it empty.
+     *
+     * <p>Example: {@code store.modify("queue", ListValue.class, ListValue::new, l -> l.pushLeft(values))}
+     *
+     * <p>Removal commands work on missing keys too: LPOP on a missing key
+     * creates an empty list, pops nothing (null), sees the list is empty and
+     * stores nothing. The net effect is "nothing happened, reply nil", which
+     * is correct, with no special case needed.
+     *
+     * @param type     which value class the key must hold
+     * @param newValue creates an empty value, used when the key is missing
+     * @param action   the change to make; its return value is returned
+     * @throws WrongTypeException if the key holds a different type
+     */
+    public <T extends RedisValue, R> R modify(String key, Class<T> type,
+                                              Supplier<T> newValue, Function<T, R> action) {
+        validateKey(key);
+        long now = clock.millis();
+        Holder<R> result = new Holder<>();
+        // ^ A lambda may only use local variables that never change
+        //   ("effectively final"), so it cannot do "result = ...". The usual
+        //   workaround: a final reference to a tiny mutable box. The variable
+        //   "result" never changes; the box's contents do.
+        data.compute(key, (k, entry) -> {
+            boolean exists = entry != null && !entry.isExpired(now);
+            T value = exists ? as(type, entry.value()) : newValue.get();
+            // ^ as() throws WrongTypeException for the wrong type. An exception
+            //   thrown inside compute() leaves the map unchanged.
+            result.value = action.apply(value);
+            if (value.isEmpty()) {
+                return null;
+                // ^ Returning null from compute() deletes the key. This is the
+                //   Redis rule "empty collections do not exist".
+            }
+            return exists ? entry : new Entry(value, Entry.NO_EXPIRY);
+            // ^ An existing key keeps its Entry, and therefore its expiry.
+            //   A new key starts with no expiry.
+        });
+        return result.value;
+        // ^ WHY the change happens INSIDE compute(): suppose thread A pops the
+        //   last element of a list and then deletes the key, as two separate
+        //   steps. In between, thread B looks up the same list and pushes
+        //   "x" into it. A then deletes the key, and B's "x" vanishes with
+        //   it: a lost write. Inside compute(), the map holds the lock for
+        //   this key, so B cannot even look the key up until A has finished
+        //   all three steps.
+    }
+
+    /** A one-slot box, so a lambda can hand a result back. See {@link #modify}. */
+    private static final class Holder<R> {
+        R value;
     }
 
     // ---------- expiration commands ----------
@@ -250,6 +376,19 @@ public class MemoryStore {
     }
 
     // ---------- internals ----------
+
+    /**
+     * Checks that a stored value has the expected type and returns it as that
+     * type. This is the single place WRONGTYPE errors come from.
+     */
+    private static <T extends RedisValue> T as(Class<T> type, RedisValue value) {
+        if (!type.isInstance(value)) {
+            throw new WrongTypeException();
+        }
+        return type.cast(value);
+        // ^ type.cast(value) is the generic version of (ListValue) value: it
+        //   returns the same object, now seen as a T.
+    }
 
     /**
      * Looks up a key and applies LAZY expiration: if the entry has expired it

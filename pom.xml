@@ -31,6 +31,19 @@
 
     <build>
         <plugins>
+            <!-- Tell the jar which class has main(), so `java -jar` works -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>3.4.2</version>
+                <configuration>
+                    <archive>
+                        <manifest>
+                            <mainClass>com.miniredis.Main</mainClass>
+                        </manifest>
+                    </archive>
+                </configuration>
+            </plugin>
             <!-- Surefire is the plugin that actually runs the JUnit tests during `mvn test` -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

@@ -8,6 +8,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
+import static com.miniredis.command.CommandSpec.reads;
+import static com.miniredis.command.CommandSpec.writes;
+
 /**
  * Commands for sorted sets: ZADD, ZREM, ZRANGE, ZRANK, ZSCORE, ZCARD.
  *
@@ -26,14 +29,14 @@ final class SortedSetCommands {
         this.store = store;
     }
 
-    Map<String, CommandHandler> handlers() {
+    Map<String, CommandSpec> commands() {
         return Map.of(
-                "ZADD", this::zadd,
-                "ZREM", this::zrem,
-                "ZRANGE", this::zrange,
-                "ZRANK", this::zrank,
-                "ZSCORE", this::zscore,
-                "ZCARD", this::zcard);
+                "ZADD", writes(this::zadd),
+                "ZREM", writes(this::zrem),
+                "ZRANGE", reads(this::zrange),
+                "ZRANK", reads(this::zrank),
+                "ZSCORE", reads(this::zscore),
+                "ZCARD", reads(this::zcard));
     }
 
     /** ZADD key score member [score member ...]  ->  how many members were new */

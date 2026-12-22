@@ -4,6 +4,9 @@ import com.miniredis.store.MemoryStore;
 
 import java.util.Map;
 
+import static com.miniredis.command.CommandSpec.reads;
+import static com.miniredis.command.CommandSpec.writes;
+
 /**
  * Commands for string values: SET, GET, INCR.
  */
@@ -15,11 +18,11 @@ final class StringCommands {
         this.store = store;
     }
 
-    Map<String, CommandHandler> handlers() {
+    Map<String, CommandSpec> commands() {
         return Map.of(
-                "SET", this::set,
-                "GET", this::get,
-                "INCR", this::incr);
+                "SET", writes(this::set),
+                "GET", reads(this::get),
+                "INCR", writes(this::incr));
     }
 
     private String set(Command command) {

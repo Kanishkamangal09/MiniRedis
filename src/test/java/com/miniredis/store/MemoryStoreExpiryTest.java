@@ -143,6 +143,44 @@ class MemoryStoreExpiryTest {
         assertEquals(0, store.purgeExpired());
     }
 
+    // ---------- absolute expiry (Phase 7) ----------
+
+    @Test
+    void expireAtSetsAbsoluteExpiry() {
+        store.set("k", "v");
+        assertTrue(store.expireAt("k", 1_005_000));
+        assertEquals(1_005_000, store.expiresAt("k"));
+        assertEquals(5_000, store.ttlMillis("k"));
+    }
+
+    @Test
+    void expireAtInThePastDeletesKey() {
+        store.set("k", "v");
+        assertTrue(store.expireAt("k", 1));
+        assertFalse(store.exists("k"));
+    }
+
+    @Test
+    void expireAtOnMissingKeyReturnsFalse() {
+        assertFalse(store.expireAt("nope", 2_000_000));
+    }
+
+    @Test
+    void expiresAtReportsSpecialValues() {
+        assertEquals(MemoryStore.TTL_NO_KEY, store.expiresAt("missing"));
+        store.set("k", "v");
+        assertEquals(MemoryStore.TTL_NO_EXPIRY, store.expiresAt("k"));
+    }
+
+    @Test
+    void snapshotSkipsExpiredKeys() {
+        store.set("live", "1");
+        store.set("dying", "2", 1_000);
+        clock.advanceMillis(1_000);
+        assertEquals(1, store.snapshot().size());
+        assertEquals("live", store.snapshot().get(0).key());
+    }
+
     @Test
     void rejectsNullClock() {
         assertThrows(IllegalArgumentException.class, () -> new MemoryStore(null));

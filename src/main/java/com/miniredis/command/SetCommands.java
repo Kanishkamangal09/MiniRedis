@@ -6,6 +6,9 @@ import com.miniredis.store.SetValue;
 import java.util.List;
 import java.util.Map;
 
+import static com.miniredis.command.CommandSpec.reads;
+import static com.miniredis.command.CommandSpec.writes;
+
 /**
  * Commands for sets: SADD, SREM, SISMEMBER, SMEMBERS, SCARD.
  *
@@ -19,13 +22,13 @@ final class SetCommands {
         this.store = store;
     }
 
-    Map<String, CommandHandler> handlers() {
+    Map<String, CommandSpec> commands() {
         return Map.of(
-                "SADD", this::sadd,
-                "SREM", this::srem,
-                "SISMEMBER", this::sismember,
-                "SMEMBERS", this::smembers,
-                "SCARD", this::scard);
+                "SADD", writes(this::sadd),
+                "SREM", writes(this::srem),
+                "SISMEMBER", reads(this::sismember),
+                "SMEMBERS", reads(this::smembers),
+                "SCARD", reads(this::scard));
     }
 
     /** SADD key member [member ...]  ->  how many members were new */

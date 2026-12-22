@@ -2,7 +2,7 @@
 
 ## Current phase
 
-Phase 6 (lists, sets, sorted sets) implemented and tested. Next: Phase 7 (persistence).
+Phase 7 (persistence) implemented and tested. Next: Phase 8 (RESP2 protocol).
 
 ## Environment (verified 2026-11-19)
 
@@ -39,11 +39,17 @@ Phase 6 (lists, sets, sorted sets) implemented and tested. Next: Phase 7 (persis
 - [x] Phase 6: 16 new commands (LPUSH RPUSH LPOP RPOP LLEN LRANGE SADD SREM SISMEMBER SMEMBERS SCARD ZADD ZREM ZRANGE ZRANK ZSCORE ZCARD, TYPE); 27 total
 - [x] Phase 6: 58 new tests; all 79 earlier tests passed unchanged after the refactor; suite run 6 times green; netcat demo of every type (verified 2026-12-22)
 - [x] Demonstrated the lost-write race: doing the change outside `compute()` made 105-351 pops find an empty list
+- [x] Phase 7: `AppendOnlyFile` (append, load with crash repair, atomic rewrite via temp file + rename) and `FsyncPolicy` (always / everysec / no)
+- [x] Phase 7: commands flagged read/write via `CommandSpec`; executor logs successful writes under a write lock; relative expiry logged as `PEXPIREAT`
+- [x] Phase 7: `replay` on startup, `SnapshotSerializer` + `REWRITEAOF` for compaction (also run at every startup), `PEXPIREAT` command
+- [x] Phase 7: `ServerConfig` with `--port`, `--aof`, `--no-aof`, `--fsync`; shutdown hook flushes and fsyncs the file
+- [x] Phase 7: 36 new tests; suite run 6 times green; removing the write lock made the replay-order test fail 3/3 (verified 2026-12-22)
+- [x] Phase 7: manual check: clean stop + restart, then `kill -9` + restart, all data recovered including TTL countdown
 
 ## Pending
 
-- [ ] Commit Phase 6 work
-- [ ] Phase 7: persistence (snapshot and/or append-only log) and recovery on startup
+- [ ] Commit Phase 7 work
+- [ ] Phase 8: RESP2 protocol so `redis-cli` can connect
 
 ## Concepts learned
 
@@ -55,6 +61,7 @@ Phase 6 (lists, sets, sorted sets) implemented and tested. Next: Phase 7 (persis
 - Absolute expiry timestamps vs relative TTL, lazy vs active expiration, java.time.Clock injection and test doubles, constructor chaining, nested records, Iterator.remove, Long.parseLong and NumberFormatException, integer rounding (Phase 4 lesson)
 - Threads vs thread pools, ExecutorService, ScheduledExecutorService, daemon threads, race conditions and lost updates, ConcurrentHashMap and its atomic compute methods, conditional remove, AtomicInteger, CountDownLatch and Future in tests, shutting down threads blocked on socket reads (Phase 5 lesson)
 - Sealed interfaces, ArrayDeque vs ArrayList, HashSet, TreeSet and Comparator chains, red-black tree complexity, generic methods with Class<T> tokens, Supplier/Function functional interfaces, synchronized methods and object monitors, two-level locking, replacing a switch with a handler map, generic type inference errors, validate-everything-first for all-or-nothing commands (Phase 6 lesson)
+- Page cache vs disk, fsync and FileChannel.force, append-only logs, replay, crash repair of a torn last line, atomic rename for safe file replacement, absolute vs relative time in logs, synchronized blocks and a dedicated lock object, enums, pattern-matching switch over a sealed interface, @TempDir tests (Phase 7 lesson)
 
 ## Architectural decisions
 
@@ -77,6 +84,10 @@ Phase 6 (lists, sets, sorted sets) implemented and tested. Next: Phase 7 (persis
 - Missing keys are handled by running the operation on a fresh empty value, which gives Redis's "missing key = empty collection" answers without special cases.
 - Commands are grouped per data type and registered in a name-to-handler map; duplicate names fail at startup. All reply formatting lives in `Replies` to prepare for RESP2.
 - Multi-value replies are space-separated on one line (text protocol limitation until Phase 8).
+- Persistence is an append-only file of normalized write commands (Redis AOF style). No binary snapshot format; compaction rewrites the AOF from a snapshot of the store instead.
+- With persistence on, all writes hold one executor-wide lock across "apply + append" so the log order matches memory. Reads stay lock-free. Trade-off documented in docs/persistence.md.
+- Default fsync policy is `everysec`, matching Redis. Startup always replays then compacts.
+- A replay error refuses to start the server rather than skipping lines.
 - Replies are plain Strings for now. A `Reply` type may be introduced in Phase 8 when RESP2 needs typed replies (integer vs bulk string).
 
 ## Known bugs
@@ -85,8 +96,8 @@ None yet.
 
 ## Test status
 
-137 tests (125 unit/concurrency + 12 socket integration), all passing (mvn clean test, 2026-12-22).
+173 tests (161 unit/concurrency/persistence + 12 socket integration), all passing (mvn clean test, 2026-12-22).
 
 ## Next recommended task
 
-Commit, then start Phase 7: persistence, so data survives a restart.
+Commit, then start Phase 8: RESP2, the real Redis wire protocol.

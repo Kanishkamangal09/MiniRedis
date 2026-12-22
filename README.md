@@ -8,11 +8,11 @@ persistence and the RESP2 protocol.
 
 ## Status
 
-Phase 6 complete: concurrent TCP server with strings, lists, sets and sorted sets, key expiration and background cleanup.
+Phase 7 complete: concurrent TCP server with strings, lists, sets and sorted sets, key expiration, and append-only-file persistence.
 
 ## Supported commands
 
-27 commands across four data types. Command names are case-insensitive.
+29 commands across four data types. Command names are case-insensitive.
 
 **Generic** (any key type)
 
@@ -22,10 +22,12 @@ Phase 6 complete: concurrent TCP server with strings, lists, sets and sorted set
 | `DEL key`            | `1` if removed, `0` if missing             |
 | `EXISTS key`         | `1` or `0`                                 |
 | `EXPIRE key seconds` | `1` if set, `0` if no such key             |
+| `PEXPIREAT key ms`   | expire at an absolute Unix time in ms      |
 | `TTL key`            | seconds left, `-1` no expiry, `-2` no key  |
 | `TYPE key`           | `string`, `list`, `set`, `zset` or `none`  |
 | `DBSIZE`             | number of keys                             |
 | `QUIT`               | `BYE`, then the connection closes          |
+| `REWRITEAOF`         | compacts the append-only file, `OK`        |
 
 **Strings**
 
@@ -70,6 +72,13 @@ Errors are replied as `ERR <message>`. Using a key as the wrong type (for exampl
 string) replies `WRONGTYPE Operation against a key holding the wrong kind of value`. Multi-value
 replies are printed on one line separated by spaces; an empty result is `(empty array)`.
 
+## Persistence
+
+Every successful write is appended to `data/appendonly.aof`. On startup the file is replayed, then
+compacted to the shortest set of commands that recreates the data. Writes survive a crash of the
+server process; how much survives a power loss depends on `--fsync`. Details, guarantees and
+limitations are in [docs/persistence.md](docs/persistence.md).
+
 ## Data structures
 
 | Type        | Backing structure                 | Key operations                           |
@@ -96,8 +105,11 @@ mvn test
 
 ```bash
 mvn package
-java -jar target/miniredis-server-0.1.0-SNAPSHOT.jar        # listens on 6379
-java -jar target/miniredis-server-0.1.0-SNAPSHOT.jar 6390   # or any port
+java -jar target/miniredis-server-0.1.0-SNAPSHOT.jar                     # port 6379, saves to data/appendonly.aof
+java -jar target/miniredis-server-0.1.0-SNAPSHOT.jar --port 6390
+java -jar target/miniredis-server-0.1.0-SNAPSHOT.jar --fsync always       # always | everysec (default) | no
+java -jar target/miniredis-server-0.1.0-SNAPSHOT.jar --aof /path/my.aof
+java -jar target/miniredis-server-0.1.0-SNAPSHOT.jar --no-aof             # memory only
 ```
 
 Talk to it from another terminal with netcat. One command per line, `QUIT` to leave:

@@ -6,6 +6,9 @@ import com.miniredis.store.MemoryStore;
 import java.util.List;
 import java.util.Map;
 
+import static com.miniredis.command.CommandSpec.reads;
+import static com.miniredis.command.CommandSpec.writes;
+
 /**
  * Commands for lists: LPUSH, RPUSH, LPOP, RPOP, LLEN, LRANGE.
  *
@@ -20,14 +23,14 @@ final class ListCommands {
         this.store = store;
     }
 
-    Map<String, CommandHandler> handlers() {
+    Map<String, CommandSpec> commands() {
         return Map.of(
-                "LPUSH", this::lpush,
-                "RPUSH", this::rpush,
-                "LPOP", this::lpop,
-                "RPOP", this::rpop,
-                "LLEN", this::llen,
-                "LRANGE", this::lrange);
+                "LPUSH", writes(this::lpush),
+                "RPUSH", writes(this::rpush),
+                "LPOP", writes(this::lpop),
+                "RPOP", writes(this::rpop),
+                "LLEN", reads(this::llen),
+                "LRANGE", reads(this::lrange));
     }
 
     /** LPUSH key value [value ...]  ->  new length of the list */

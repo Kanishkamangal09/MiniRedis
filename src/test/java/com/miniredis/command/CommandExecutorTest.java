@@ -137,6 +137,18 @@ class CommandExecutorTest {
         assertTrue(executor.execute("SET k v EX").startsWith("ERR"));
     }
 
+    // ---------- PEXPIREAT (Phase 7) ----------
+
+    @Test
+    void pexpireatExpiresAtAbsoluteTime() {
+        executor.execute("SET k v");
+        assertEquals("1", executor.execute("PEXPIREAT k 5000"));
+        // ^ The FakeClock in this test starts at 0, so 5000 ms is 5 s from now.
+        assertEquals("5", executor.execute("TTL k"));
+        assertEquals("0", executor.execute("PEXPIREAT missing 5000"));
+        assertTrue(executor.execute("PEXPIREAT k -1").startsWith("ERR"));
+    }
+
     // ---------- INCR ----------
 
     @Test

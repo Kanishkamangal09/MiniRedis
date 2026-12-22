@@ -1,6 +1,8 @@
 package com.miniredis.store;
 
 import java.time.Clock;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
@@ -330,6 +332,63 @@ public class MemoryStore {
         //   entry here. If the key is absent the lambda never runs and null
         //   is returned.
         return updated != null;
+    }
+
+    /**
+     * Sets the expiry of an existing key to an ABSOLUTE moment (epoch millis).
+     * Used by PEXPIREAT, which is how the append-only file records expiry:
+     * a relative "EX 10" replayed after a restart an hour later would wrongly
+     * give the key 10 fresh seconds, while an absolute time stays correct.
+     *
+     * A moment that has already passed deletes the key immediately (Redis
+     * does the same).
+     *
+     * @return true if the key existed, false if not
+     */
+    public boolean expireAt(String key, long epochMillis) {
+        validateKey(key);
+        long now = clock.millis();
+        Holder<Boolean> existed = new Holder<>();
+        existed.value = false;
+        data.computeIfPresent(key, (k, entry) -> {
+            if (entry.isExpired(now)) {
+                return null;
+            }
+            existed.value = true;
+            return epochMillis <= now ? null : new Entry(entry.value(), epochMillis);
+        });
+        return existed.value;
+    }
+
+    /**
+     * @return the absolute expiry in epoch millis, {@link #TTL_NO_EXPIRY} if
+     *         the key never expires, or {@link #TTL_NO_KEY} if it does not exist
+     */
+    public long expiresAt(String key) {
+        validateKey(key);
+        Entry entry = liveEntry(key);
+        return entry == null ? TTL_NO_KEY : entry.expiresAtMillis();
+        // ^ Entry.NO_EXPIRY and TTL_NO_EXPIRY are both -1, so no conversion.
+    }
+
+    /**
+     * Captures every live key with its value and expiry.
+     *
+     * The values in the result are the LIVE objects, not copies, so the
+     * caller must make sure nobody writes to the store until it has finished
+     * reading them. The command executor does this by holding its write lock
+     * while it rewrites the append-only file.
+     */
+    public List<KeySnapshot> snapshot() {
+        long now = clock.millis();
+        List<KeySnapshot> result = new ArrayList<>();
+        for (Map.Entry<String, Entry> e : data.entrySet()) {
+            Entry entry = e.getValue();
+            if (!entry.isExpired(now)) {
+                result.add(new KeySnapshot(e.getKey(), entry.value(), entry.expiresAtMillis()));
+            }
+        }
+        return result;
     }
 
     /**

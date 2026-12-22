@@ -8,7 +8,9 @@ persistence and the RESP2 protocol.
 
 ## Status
 
-Phase 8 complete: a concurrent TCP server speaking RESP2, so the official `redis-cli` can connect. Supports strings, lists, sets and sorted sets, key expiration, and append-only-file persistence.
+Phase 9 complete: a concurrent TCP server speaking RESP2, so the official `redis-cli` can connect.
+Supports strings, lists, sets and sorted sets, key expiration, and append-only-file persistence.
+A separate Spring Boot application exposes it as a REST API.
 
 ## Supported commands
 
@@ -71,6 +73,24 @@ Phase 8 complete: a concurrent TCP server speaking RESP2, so the official `redis
 
 Errors are replied as `ERR <message>`. Using a key as the wrong type (for example `LPUSH` on a
 string) replies `WRONGTYPE Operation against a key holding the wrong kind of value`.
+
+## Architecture
+
+```
+                        ┌──────────────────────── MiniRedis server (plain Java) ────────────────────────┐
+ redis-cli ─┐           │                                                                                │
+            ├─ RESP2 ──▶│ RedisServer ─▶ RespReader ─▶ CommandExecutor ─▶ *Commands ─▶ MemoryStore      │
+ REST API ──┘   TCP     │ (thread pool)  RespEncoder ◀─ Reply                     │      ▲              │
+  (Spring Boot)         │                                     AppendOnlyFile ◀────┘      ExpirationSweeper│
+                        └────────────────────────────────────────────────────────────────────────────────┘
+```
+
+## Spring Boot REST API
+
+[`miniredis-rest-api/`](miniredis-rest-api/README.md) is a separate Spring Boot 4 application that
+uses MiniRedis as its data store. It has its own RESP client with a connection pool, REST endpoints
+under `/api/keys`, problem-detail error responses, an Actuator health check that pings MiniRedis,
+and Micrometer metrics for every command.
 
 ## Protocol
 
@@ -151,7 +171,8 @@ INCR visits
 ```
 src/main/java/com/miniredis/   server source code
 src/test/java/com/miniredis/   JUnit 5 tests
-docs/                          design notes and diagrams
+docs/                          design notes (protocol, persistence)
+miniredis-rest-api/            separate Spring Boot application (own pom.xml)
 DEVELOPMENT_LOG.md             progress, decisions, next steps
 ```
 

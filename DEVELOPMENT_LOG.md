@@ -2,7 +2,7 @@
 
 ## Current phase
 
-Phase 8 (RESP2 protocol) implemented and tested; the official redis-cli works against MiniRedis. Next: Phase 9 (Spring Boot client application).
+Phase 9 (Spring Boot REST API) implemented and tested. Next: Phase 10 (performance and benchmarking).
 
 ## Environment (verified 2026-11-19)
 
@@ -51,11 +51,16 @@ Phase 8 (RESP2 protocol) implemented and tested; the official redis-cli works ag
 - [x] Phase 8: `ECHO` command; parser upper-cases with `Locale.ROOT`
 - [x] Phase 8: 42 new tests; suite run 6 times green (verified 2026-12-22)
 - [x] Phase 8: verified with redis-cli 8.12.2 (installed via `brew install redis`): all types, spaces, unicode, newlines, errors, interactive mode (driven with expect), and restart with tricky values
+- [x] Phase 9: separate project `miniredis-rest-api/` on Spring Boot 4.2.1 (own pom, no shared main code)
+- [x] Phase 9: plain-Java client: `RespConnection` (own RESP encoder/decoder, timeouts, TCP_NODELAY), `ConnectionPool` (semaphore-bounded, lazy, discards broken connections), `MiniRedisClient` (typed methods, retry-once for idempotent commands only, Micrometer timer per command/outcome)
+- [x] Phase 9: Spring layer: `@ConfigurationProperties` record with validation, `@Bean` client with destroy method, `KeyValueService`, `KeyController` (GET/PUT/DELETE/increment), `GlobalExceptionHandler` (ProblemDetail: 404/400/409/502/503), `MiniRedisHealthIndicator`
+- [x] Phase 9: 27 tests against a real in-process MiniRedis (client, MockMvc API, server-down); retry test verified to fail with retries disabled; suite run 4 times green (verified 2026-12-22)
+- [x] Phase 9: manual check with both apps as separate processes: curl CRUD, redis-cli cross-check, MiniRedis killed (503 + health DOWN) and restarted (automatic recovery, data reloaded from AOF)
 
 ## Pending
 
-- [ ] Commit Phase 8 work
-- [ ] Phase 9: separate Spring Boot application that talks to MiniRedis over RESP
+- [ ] Commit Phase 9 work
+- [ ] Phase 10: benchmark with redis-benchmark (and JMH where useful), profile, identify bottlenecks, document measured results
 
 ## Concepts learned
 
@@ -69,6 +74,7 @@ Phase 8 (RESP2 protocol) implemented and tested; the official redis-cli works ag
 - Sealed interfaces, ArrayDeque vs ArrayList, HashSet, TreeSet and Comparator chains, red-black tree complexity, generic methods with Class<T> tokens, Supplier/Function functional interfaces, synchronized methods and object monitors, two-level locking, replacing a switch with a handler map, generic type inference errors, validate-everything-first for all-or-nothing commands (Phase 6 lesson)
 - Page cache vs disk, fsync and FileChannel.force, append-only logs, replay, crash repair of a torn last line, atomic rename for safe file replacement, absolute vs relative time in logs, synchronized blocks and a dedicated lock object, enums, pattern-matching switch over a sealed interface, @TempDir tests (Phase 7 lesson)
 - RESP2 framing (length-prefixed bulk strings), bytes vs characters and UTF-8 lengths, byte streams vs Readers, recursion for nested arrays, inline vs array requests, pipelining, untrusted length limits, CRLF injection, default interface methods, Locale.ROOT, round-trip tests, debugging a terminal emulation problem with expect (Phase 8 lesson)
+- Spring Boot auto-configuration and component scanning, beans and @Bean factory methods, constructor injection, @ConfigurationProperties records with validation, controller/service/client layering, @RestControllerAdvice and ProblemDetail, HTTP semantics (PUT vs POST, 404/409/502/503), Actuator health indicators, Micrometer timers, connection pooling with a Semaphore, idempotency and safe retries, volatile, @SpringBootTest + MockMvc + @DynamicPropertySource (Phase 9 lesson)
 
 ## Architectural decisions
 
@@ -94,6 +100,9 @@ Phase 8 (RESP2 protocol) implemented and tested; the official redis-cli works ag
 - The append-only file uses the same RESP encoding as the network, like Redis.
 - `CommandExecutor.execute(String)` is kept as a test/human convenience returning a display string; the server uses `execute(List<String>)`.
 - Server flushes after every reply. Flushing only when no further input is buffered would reduce system calls under pipelining (Phase 10 idea).
+- The Spring Boot app is a separate Maven project in `miniredis-rest-api/`. It depends on the server artifact only in test scope, to start a real server in integration tests. Run `mvn install` at the root before testing it.
+- The REST client implements RESP itself rather than sharing server code: the protocol is the contract.
+- Only idempotent commands are retried after connection failures; INCR is never retried.
 - Persistence is an append-only file of normalized write commands (Redis AOF style). No binary snapshot format; compaction rewrites the AOF from a snapshot of the store instead.
 - With persistence on, all writes hold one executor-wide lock across "apply + append" so the log order matches memory. Reads stay lock-free. Trade-off documented in docs/persistence.md.
 - Default fsync policy is `everysec`, matching Redis. Startup always replays then compacts.
@@ -106,8 +115,9 @@ None yet.
 
 ## Test status
 
-215 tests (197 unit/concurrency/persistence/protocol + 18 socket integration), all passing (mvn clean test, 2026-12-22).
+Server: 215 tests (197 unit/concurrency/persistence/protocol + 18 socket integration), all passing (mvn clean test, 2026-12-22).
+REST API: 27 tests, all passing (mvn test in miniredis-rest-api/, 2026-12-22).
 
 ## Next recommended task
 
-Commit, then start Phase 9: a separate Spring Boot REST application that uses MiniRedis as its data store.
+Commit, then start Phase 10: measure MiniRedis performance with redis-benchmark and find the bottlenecks.

@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -20,11 +21,19 @@ class AppendOnlyFileTest {
     @TempDir
     Path dir;
     // ^ JUnit creates a fresh empty folder for each test, puts its path here,
-    //   and deletes it afterwards. Tests never touch your real data/ folder
-    //   and never interfere with each other.
+    //   and deletes it afterwards. Tests never touch your real data/ folder.
 
     private Path file() {
         return dir.resolve("test.aof");
+    }
+
+    /** "SET a 1" -> [SET, a, 1]. Only for test values without spaces. */
+    private static List<String> cmd(String line) {
+        return Arrays.asList(line.split(" "));
+    }
+
+    private static List<List<String>> cmds(String... lines) {
+        return Arrays.stream(lines).map(AppendOnlyFileTest::cmd).toList();
     }
 
     @Test
@@ -33,78 +42,105 @@ class AppendOnlyFileTest {
     }
 
     @Test
-    void appendedLinesCanBeLoadedBack() throws IOException {
+    void appendedCommandsCanBeLoadedBack() throws IOException {
         try (AppendOnlyFile aof = AppendOnlyFile.open(file(), FsyncPolicy.ALWAYS)) {
-            aof.append(List.of("SET a 1", "SET b 2"));
-            aof.append(List.of("DEL a"));
+            aof.append(cmds("SET a 1", "SET b 2"));
+            aof.append(cmds("DEL a"));
         }
-        assertEquals(List.of("SET a 1", "SET b 2", "DEL a"), AppendOnlyFile.load(file()));
+        assertEquals(cmds("SET a 1", "SET b 2", "DEL a"), AppendOnlyFile.load(file()));
+    }
+
+    @Test
+    void fileIsRespEncoded() throws IOException {
+        try (AppendOnlyFile aof = AppendOnlyFile.open(file(), FsyncPolicy.NO)) {
+            aof.append(List.of(List.of("SET", "k", "a b")));
+        }
+        assertEquals("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$3\r\na b\r\n", Files.readString(file()));
+        // ^ The same bytes redis-cli would send over the network.
+    }
+
+    @Test
+    void valuesWithNewlinesRoundTrip() throws IOException {
+        List<String> command = List.of("SET", "k", "line1\nline2\r\n");
+        try (AppendOnlyFile aof = AppendOnlyFile.open(file(), FsyncPolicy.NO)) {
+            aof.append(List.of(command));
+        }
+        assertEquals(List.of(command), AppendOnlyFile.load(file()));
     }
 
     @Test
     void reopeningAppendsInsteadOfOverwriting() throws IOException {
         try (AppendOnlyFile aof = AppendOnlyFile.open(file(), FsyncPolicy.NO)) {
-            aof.append(List.of("SET a 1"));
+            aof.append(cmds("SET a 1"));
         }
         try (AppendOnlyFile aof = AppendOnlyFile.open(file(), FsyncPolicy.NO)) {
-            aof.append(List.of("SET b 2"));
+            aof.append(cmds("SET b 2"));
         }
-        assertEquals(List.of("SET a 1", "SET b 2"), AppendOnlyFile.load(file()));
+        assertEquals(cmds("SET a 1", "SET b 2"), AppendOnlyFile.load(file()));
     }
 
     @Test
     void createsMissingParentFolders() throws IOException {
         Path nested = dir.resolve("a/b/c/test.aof");
         try (AppendOnlyFile aof = AppendOnlyFile.open(nested, FsyncPolicy.NO)) {
-            aof.append(List.of("SET a 1"));
+            aof.append(cmds("SET a 1"));
         }
         assertTrue(Files.exists(nested));
     }
 
     @Test
-    void incompleteLastLineIsDroppedAndFileRepaired() throws IOException {
-        Files.writeString(file(), "SET a 1\nSET b 2\nSET c thr", StandardCharsets.UTF_8);
-        // ^ Simulates a crash halfway through writing "SET c three\n".
-        assertEquals(List.of("SET a 1", "SET b 2"), AppendOnlyFile.load(file()));
-        assertEquals("SET a 1\nSET b 2\n", Files.readString(file()));
+    void tornLastCommandIsDroppedAndFileRepaired() throws IOException {
+        String complete = "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n";
+        Files.writeString(file(), complete + "*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$5\r\nhal", StandardCharsets.UTF_8);
+        // ^ Simulates a crash halfway through writing the second command.
+        assertEquals(cmds("SET a 1"), AppendOnlyFile.load(file()));
+        assertEquals(complete, Files.readString(file()));
         // ^ The fragment is gone from the file itself, not just ignored...
         try (AppendOnlyFile aof = AppendOnlyFile.open(file(), FsyncPolicy.NO)) {
-            aof.append(List.of("SET d 4"));
+            aof.append(cmds("SET d 4"));
         }
-        assertEquals(List.of("SET a 1", "SET b 2", "SET d 4"), AppendOnlyFile.load(file()));
-        // ^ ...so the next append starts on a clean line instead of producing
-        //   the corrupt line "SET c thrSET d 4".
+        assertEquals(cmds("SET a 1", "SET d 4"), AppendOnlyFile.load(file()));
+        // ^ ...so the next append starts cleanly.
     }
 
     @Test
-    void fileWithOnlyAFragmentLoadsAsEmpty() throws IOException {
-        Files.writeString(file(), "SET a", StandardCharsets.UTF_8);
-        assertEquals(List.of(), AppendOnlyFile.load(file()));
-        assertEquals(0, Files.size(file()));
-    }
-
-    @Test
-    void truncationInsideMultiByteCharacterIsRepaired() throws IOException {
-        byte[] complete = "SET a 1\n".getBytes(StandardCharsets.UTF_8);
-        byte[] partial = "SET b é".getBytes(StandardCharsets.UTF_8);
-        // ^ "é" is two bytes in UTF-8. We will cut it in half.
+    void tornInsideMultiByteCharacterIsRepaired() throws IOException {
+        byte[] complete = "*1\r\n$4\r\nPING\r\n".getBytes(StandardCharsets.UTF_8);
+        byte[] partial = "*2\r\n$4\r\nECHO\r\n$2\r\né".getBytes(StandardCharsets.UTF_8);
+        // ^ "é" is two bytes. We cut the file between them.
         byte[] damaged = new byte[complete.length + partial.length - 1];
         System.arraycopy(complete, 0, damaged, 0, complete.length);
         System.arraycopy(partial, 0, damaged, complete.length, partial.length - 1);
         Files.write(file(), damaged);
-        assertEquals(List.of("SET a 1"), AppendOnlyFile.load(file()));
+        assertEquals(cmds("PING"), AppendOnlyFile.load(file()));
+        assertEquals(complete.length, Files.size(file()));
+    }
+
+    @Test
+    void corruptionInTheMiddleFailsLoudly() throws IOException {
+        Files.writeString(file(), "*1\r\n$4\r\nPING\r\n*1\r\n:9\r\n*1\r\n$4\r\nPING\r\n");
+        // ^ The middle command has an integer where a bulk string must be.
+        //   That is not a torn write; something damaged the file.
+        IOException e = assertThrows(IOException.class, () -> AppendOnlyFile.load(file()));
+        assertTrue(e.getMessage().contains("corrupt at byte 14"), e.getMessage());
+    }
+
+    @Test
+    void phase7PlainTextFormatStillLoads() throws IOException {
+        Files.writeString(file(), "SET a 1\nRPUSH l x y\n");
+        assertEquals(cmds("SET a 1", "RPUSH l x y"), AppendOnlyFile.load(file()));
     }
 
     @Test
     void rewriteReplacesContentsAndLaterAppendsGoToNewFile() throws IOException {
         try (AppendOnlyFile aof = AppendOnlyFile.open(file(), FsyncPolicy.NO)) {
-            aof.append(List.of("INCR n", "INCR n", "INCR n"));
-            aof.rewrite(List.of("SET n 3"));
-            aof.append(List.of("INCR n"));
-            // ^ If rewrite() forgot to reopen the file, this line would go to
-            //   the old, replaced file and be lost.
+            aof.append(cmds("INCR n", "INCR n", "INCR n"));
+            aof.rewrite(cmds("SET n 3"));
+            aof.append(cmds("INCR n"));
+            // ^ If rewrite() forgot to reopen the file, this command would go
+            //   to the old, replaced file and be lost.
         }
-        assertEquals(List.of("SET n 3", "INCR n"), AppendOnlyFile.load(file()));
+        assertEquals(cmds("SET n 3", "INCR n"), AppendOnlyFile.load(file()));
         assertFalse(Files.exists(dir.resolve("test.aof.rewrite.tmp")));
     }
 
@@ -114,15 +150,15 @@ class AppendOnlyFileTest {
         aof.close();
         aof.close();
         // ^ Closing twice is allowed...
-        assertThrows(IllegalStateException.class, () -> aof.append(List.of("SET a 1")));
+        assertThrows(IllegalStateException.class, () -> aof.append(cmds("SET a 1")));
         // ^ ...but writing to a closed file is a bug in the caller.
     }
 
     @Test
     void everySecondPolicyWritesThroughImmediately() throws IOException {
         try (AppendOnlyFile aof = AppendOnlyFile.open(file(), FsyncPolicy.EVERY_SECOND)) {
-            aof.append(List.of("SET a 1"));
-            assertEquals(List.of("SET a 1"), AppendOnlyFile.load(file()));
+            aof.append(cmds("SET a 1"));
+            assertEquals(cmds("SET a 1"), AppendOnlyFile.load(file()));
             // ^ Already readable before close(): every append is flushed to
             //   the OS at once. Only the fsync to disk waits for the timer.
         }

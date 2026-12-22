@@ -1,16 +1,18 @@
 package com.miniredis.server;
 
 import com.miniredis.command.CommandExecutor;
+import com.miniredis.protocol.InlineParser;
+import com.miniredis.protocol.Reply;
+import com.miniredis.protocol.RespEncoder;
+import com.miniredis.protocol.RespReader;
 import com.miniredis.store.MemoryStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
+import java.io.BufferedInputStream;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
+import java.io.OutputStream;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -53,31 +55,51 @@ class RedisServerTest {
     }
 
     /**
-     * Tiny test-only client: opens a socket, lets us send a line and read a line.
-     * Implements AutoCloseable so it works with try-with-resources.
+     * Tiny test-only RESP client: sends commands as RESP arrays (like
+     * redis-cli) and reads typed replies. Implements AutoCloseable so it works
+     * with try-with-resources.
      */
     private static class TestClient implements AutoCloseable {
         private final Socket socket;
-        private final BufferedReader in;
-        private final BufferedWriter out;
+        private final RespReader in;
+        private final OutputStream out;
 
         TestClient(int port) throws IOException {
             socket = new Socket("localhost", port);
             socket.setSoTimeout(5_000);
-            // ^ If the server never replies, readLine() throws after 5 s
+            // ^ If the server never replies, a read throws after 5 s
             //   instead of hanging the whole test run forever.
-            // ^ The CLIENT side of a connection. "localhost" = this machine.
-            //   This call performs the TCP handshake with our ServerSocket.
-            in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
-            out = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8));
+            in = new RespReader(new BufferedInputStream(socket.getInputStream()));
+            out = socket.getOutputStream();
         }
 
-        String send(String line) throws IOException {
-            out.write(line);
-            out.write('\n');
+        /** Sends exact words as one RESP array and returns the typed reply. */
+        Reply sendWords(String... words) throws IOException {
+            out.write(RespEncoder.encodeCommand(List.of(words)));
             out.flush();
-            return in.readLine();
-            // ^ Request, then wait for exactly one reply line.
+            return in.readReply();
+        }
+
+        /**
+         * Convenience: splits a typed line into words, sends it as RESP, and
+         * returns the reply in display form ("OK", "alice", "(nil)", ...).
+         */
+        String send(String line) throws IOException {
+            List<String> words = InlineParser.tokenize(line);
+            return sendWords(words.toArray(new String[0])).toDisplayString();
+            // ^ toArray(new String[0]) converts a List<String> to a String[],
+            //   which is what the String... parameter of sendWords expects.
+        }
+
+        /** Sends raw bytes exactly as given: for inline and malformed input. */
+        void sendRaw(String text) throws IOException {
+            out.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            out.flush();
+        }
+
+        /** @return the next reply, or null once the server closed the connection */
+        Reply readReply() throws IOException {
+            return in.readReply();
         }
 
         @Override
@@ -120,8 +142,9 @@ class RedisServerTest {
     @Test
     void quitClosesConnection() throws IOException {
         try (TestClient client = new TestClient(server.port())) {
-            assertEquals("BYE", client.send("QUIT"));
-            assertNull(client.in.readLine());
+            assertEquals("OK", client.send("QUIT"));
+            // ^ Redis replies +OK to QUIT (Phase 3-7 MiniRedis said BYE).
+            assertNull(client.readReply());
             // ^ readLine() returning null means the SERVER closed the socket.
         }
     }
@@ -184,7 +207,7 @@ class RedisServerTest {
         TestClient idle = new TestClient(server.port());
         assertEquals("PONG", idle.send("PING"));
         server.stop();
-        assertNull(idle.in.readLine());
+        assertNull(idle.readReply());
         // ^ The server closed our socket during stop(); we read end-of-stream.
         idle.close();
         assertEquals(0, server.connectedClients());
@@ -208,5 +231,81 @@ class RedisServerTest {
     void portBeforeStartIsAnError() {
         RedisServer unstarted = new RedisServer(0, new CommandExecutor(store));
         assertThrows(IllegalStateException.class, unstarted::port);
+    }
+
+    // ---------- Phase 8: RESP2 ----------
+
+    @Test
+    void repliesHaveTheirRespTypes() throws IOException {
+        try (TestClient c = new TestClient(server.port())) {
+            assertEquals(new Reply.SimpleString("OK"), c.sendWords("SET", "k", "v"));
+            assertEquals(new Reply.BulkString("v"), c.sendWords("GET", "k"));
+            assertEquals(Reply.NIL, c.sendWords("GET", "missing"));
+            assertEquals(new Reply.IntegerReply(1), c.sendWords("EXISTS", "k"));
+            assertEquals(new Reply.IntegerReply(2), c.sendWords("LPUSH", "l", "a", "b"));
+            assertEquals(Reply.bulkArray(List.of("b", "a")), c.sendWords("LRANGE", "l", "0", "-1"));
+        }
+    }
+
+    @Test
+    void valuesMayContainSpacesNewlinesAndUnicode() throws IOException {
+        String tricky = "hello world\r\nsecond line, café ☕";
+        // ^ Spaces, CR LF, and multi-byte UTF-8. With the old line protocol
+        //   this value was impossible to store.
+        try (TestClient c = new TestClient(server.port())) {
+            c.sendWords("SET", "k", tricky);
+            assertEquals(new Reply.BulkString(tricky), c.sendWords("GET", "k"));
+        }
+        assertEquals(tricky, store.get("k"));
+    }
+
+    @Test
+    void inlineCommandsFromNetcatStillWork() throws IOException {
+        try (TestClient c = new TestClient(server.port())) {
+            c.sendRaw("SET greeting \"hi there\"\r\n");
+            assertEquals(Reply.OK, c.readReply());
+            c.sendRaw("\n");
+            // ^ A blank line gets no reply at all...
+            c.sendRaw("GET greeting\n");
+            assertEquals(new Reply.BulkString("hi there"), c.readReply());
+            // ^ ...so the next reply we read belongs to GET.
+        }
+    }
+
+    @Test
+    void pipelinedCommandsAreAnsweredInOrder() throws IOException {
+        try (TestClient c = new TestClient(server.port())) {
+            c.sendRaw("*3\r\n$3\r\nSET\r\n$1\r\nn\r\n$1\r\n1\r\n"
+                    + "*2\r\n$4\r\nINCR\r\n$1\r\nn\r\n"
+                    + "*2\r\n$4\r\nINCR\r\n$1\r\nn\r\n");
+            // ^ Three commands in one write, without waiting for any reply.
+            assertEquals(Reply.OK, c.readReply());
+            assertEquals(Reply.integer(2), c.readReply());
+            assertEquals(Reply.integer(3), c.readReply());
+        }
+    }
+
+    @Test
+    void protocolErrorRepliesAndClosesConnection() throws IOException {
+        try (TestClient c = new TestClient(server.port())) {
+            c.sendRaw("*1\r\n:5\r\n");
+            // ^ An array element must be a bulk string ($), not an integer (:).
+            Reply reply = c.readReply();
+            assertTrue(reply.toDisplayString().startsWith("ERR Protocol error"), reply.toString());
+            assertNull(c.readReply());
+        }
+    }
+
+    @Test
+    void oversizedBulkLengthIsRejectedWithoutAllocating() throws IOException {
+        try (TestClient c = new TestClient(server.port())) {
+            c.sendRaw("*1\r\n$2000000000\r\n");
+            // ^ Claims a 2 GB value. Must be refused, not allocated.
+            assertTrue(c.readReply().toDisplayString().startsWith("ERR Protocol error"));
+        }
+        try (TestClient c = new TestClient(server.port())) {
+            assertEquals("PONG", c.send("PING"));
+            // ^ The server is still healthy for everyone else.
+        }
     }
 }

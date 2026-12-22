@@ -46,13 +46,13 @@ public final class Main {
         CommandExecutor executor;
         if (config.persistenceEnabled()) {
             long started = System.currentTimeMillis();
-            List<String> log = AppendOnlyFile.load(config.aofPath());
+            List<List<String>> log = AppendOnlyFile.load(config.aofPath());
             aof = AppendOnlyFile.open(config.aofPath(), config.fsync());
             executor = new CommandExecutor(store, aof);
             int replayed = executor.replay(log);
             int compacted = executor.rewriteAppendOnlyFile();
             System.out.println("Loaded " + config.aofPath() + ": replayed " + replayed + " commands, "
-                    + store.size() + " keys, compacted to " + compacted + " lines in "
+                    + store.size() + " keys, compacted to " + compacted + " commands in "
                     + (System.currentTimeMillis() - started) + " ms (fsync: " + config.fsync() + ")");
         } else {
             executor = new CommandExecutor(store);

@@ -1,5 +1,6 @@
 package com.miniredis.command;
 
+import com.miniredis.protocol.Reply;
 import com.miniredis.store.MemoryStore;
 import com.miniredis.store.SetValue;
 
@@ -32,43 +33,43 @@ final class SetCommands {
     }
 
     /** SADD key member [member ...]  ->  how many members were new */
-    private String sadd(Command command) {
+    private Reply sadd(Command command) {
         Args.atLeast(command, 2);
         List<String> members = command.args().subList(1, command.argCount());
         int added = store.modify(command.args().get(0), SetValue.class,
                 SetValue::new, set -> set.add(members));
-        return Replies.integer(added);
+        return Reply.integer(added);
     }
 
     /** SREM key member [member ...]  ->  how many members were removed */
-    private String srem(Command command) {
+    private Reply srem(Command command) {
         Args.atLeast(command, 2);
         List<String> members = command.args().subList(1, command.argCount());
         int removed = store.modify(command.args().get(0), SetValue.class,
                 SetValue::new, set -> set.remove(members));
-        return Replies.integer(removed);
+        return Reply.integer(removed);
     }
 
     /** SISMEMBER key member  ->  1 or 0 */
-    private String sismember(Command command) {
+    private Reply sismember(Command command) {
         Args.exactly(command, 2);
         String member = command.args().get(1);
-        return Replies.bool(store.read(command.args().get(0), SetValue.class,
+        return Reply.bool(store.read(command.args().get(0), SetValue.class,
                 SetValue::new, set -> set.contains(member)));
     }
 
     /** SMEMBERS key  ->  all members, in no particular order */
-    private String smembers(Command command) {
+    private Reply smembers(Command command) {
         Args.exactly(command, 1);
-        return Replies.array(store.read(command.args().get(0), SetValue.class,
+        return Reply.bulkArray(store.read(command.args().get(0), SetValue.class,
                 SetValue::new, SetValue::members));
     }
 
     /** SCARD key  ->  number of members ("cardinality") */
-    private String scard(Command command) {
+    private Reply scard(Command command) {
         Args.exactly(command, 1);
         int size = store.read(command.args().get(0), SetValue.class,
                 SetValue::new, SetValue::size);
-        return Replies.integer(size);
+        return Reply.integer(size);
     }
 }

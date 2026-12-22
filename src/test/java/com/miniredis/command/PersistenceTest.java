@@ -2,6 +2,7 @@ package com.miniredis.command;
 
 import com.miniredis.persistence.AppendOnlyFile;
 import com.miniredis.persistence.FsyncPolicy;
+import com.miniredis.protocol.Reply;
 import com.miniredis.store.FakeClock;
 import com.miniredis.store.MemoryStore;
 import org.junit.jupiter.api.BeforeEach;
@@ -52,8 +53,12 @@ class PersistenceTest {
         return fresh;
     }
 
+    /**
+     * The commands in the file, each joined into one readable line. Fine for
+     * assertions as long as the test values contain no spaces.
+     */
     private List<String> fileLines() throws IOException {
-        return AppendOnlyFile.load(file);
+        return AppendOnlyFile.load(file).stream().map(words -> String.join(" ", words)).toList();
     }
 
     // ---------- what gets logged ----------
@@ -200,10 +205,46 @@ class PersistenceTest {
     void replayFailsLoudlyOnACorruptLine() throws IOException {
         aof.close();
         Files.writeString(file, "SET a 1\nNOTACOMMAND x\nSET b 2\n");
+        // ^ Written in the old plain-text format on purpose: it still loads.
         CommandExecutor fresh = new CommandExecutor(new MemoryStore());
         IllegalStateException e = assertThrows(IllegalStateException.class,
                 () -> fresh.replay(AppendOnlyFile.load(file)));
-        assertTrue(e.getMessage().contains("line 2"), e.getMessage());
+        assertTrue(e.getMessage().contains("command 2"), e.getMessage());
         // ^ The error names the exact line, so a human can inspect the file.
+    }
+
+    // ---------- Phase 8: RESP-encoded file ----------
+
+    @Test
+    void valuesWithSpacesAndNewlinesSurviveRestartAndRewrite() throws IOException {
+        executor.execute(List.of("SET", "note", "line one\nline two"));
+        executor.execute(List.of("RPUSH", "l", "a b", "c"));
+        executor.execute(List.of("ZADD", "z", "1", "first place"));
+        CommandExecutor once = restart();
+        assertEquals(Reply.bulk("line one\nline two"), once.execute(List.of("GET", "note")));
+
+        aof = AppendOnlyFile.open(file, FsyncPolicy.NO);
+        executor = new CommandExecutor(new MemoryStore(clock), aof);
+        executor.replay(AppendOnlyFile.load(file));
+        executor.rewriteAppendOnlyFile();
+        CommandExecutor twice = restart();
+        assertEquals(Reply.bulk("line one\nline two"), twice.execute(List.of("GET", "note")));
+        assertEquals(Reply.bulkArray(List.of("a b", "c")), twice.execute(List.of("LRANGE", "l", "0", "-1")));
+        assertEquals(Reply.bulkArray(List.of("first place")), twice.execute(List.of("ZRANGE", "z", "0", "-1")));
+    }
+
+    @Test
+    void phase7TextFileIsLoadedAndConvertedToResp() throws IOException {
+        aof.close();
+        Files.writeString(file, "SET name alice\nRPUSH jobs a b\n");
+        // ^ A file exactly as Phase 7 wrote it.
+        aof = AppendOnlyFile.open(file, FsyncPolicy.NO);
+        executor = new CommandExecutor(new MemoryStore(clock), aof);
+        executor.replay(AppendOnlyFile.load(file));
+        executor.rewriteAppendOnlyFile();
+        assertTrue(Files.readString(file).startsWith("*"), "file should now be RESP");
+        CommandExecutor after = restart();
+        assertEquals("alice", after.execute("GET name"));
+        assertEquals("a b", after.execute("LRANGE jobs 0 -1"));
     }
 }

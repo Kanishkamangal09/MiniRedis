@@ -1,5 +1,6 @@
 package com.miniredis.command;
 
+import com.miniredis.protocol.Reply;
 import com.miniredis.store.MemoryStore;
 
 import java.util.Map;
@@ -25,32 +26,32 @@ final class StringCommands {
                 "INCR", writes(this::incr));
     }
 
-    private String set(Command command) {
+    private Reply set(Command command) {
         // Two accepted shapes: "SET key value" and "SET key value EX seconds".
         String key = command.argCount() > 0 ? command.args().get(0) : null;
         if (command.argCount() == 2) {
             store.set(key, command.args().get(1));
-            return Replies.OK;
+            return Reply.OK;
         }
         if (command.argCount() == 4 && command.args().get(2).equalsIgnoreCase("EX")) {
             long seconds = Args.parsePositiveLong(command.args().get(3));
             store.set(key, command.args().get(1), seconds * 1000);
             // ^ Seconds on the wire, milliseconds in the store. The conversion
             //   lives at the boundary.
-            return Replies.OK;
+            return Reply.OK;
         }
         throw new CommandException("syntax error, expected: SET key value [EX seconds]");
     }
 
-    private String get(Command command) {
+    private Reply get(Command command) {
         Args.exactly(command, 1);
-        return Replies.bulk(store.get(command.args().get(0)));
+        return Reply.bulk(store.get(command.args().get(0)));
     }
 
-    private String incr(Command command) {
+    private Reply incr(Command command) {
         Args.exactly(command, 1);
         try {
-            return Replies.integer(store.increment(command.args().get(0)));
+            return Reply.integer(store.increment(command.args().get(0)));
         } catch (IllegalArgumentException e) {
             throw new CommandException(e.getMessage());
             // ^ The store reports "not an integer" as IllegalArgumentException.

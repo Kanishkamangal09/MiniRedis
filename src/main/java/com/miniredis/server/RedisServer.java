@@ -1,16 +1,20 @@
 package com.miniredis.server;
 
 import com.miniredis.command.CommandExecutor;
+import com.miniredis.protocol.ProtocolException;
+import com.miniredis.protocol.Reply;
+import com.miniredis.protocol.RespEncoder;
+import com.miniredis.protocol.RespReader;
 
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
+import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
-import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -21,11 +25,17 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * TCP server for MiniRedis.
  *
- * Protocol (plain text; RESP2 comes in Phase 8):
+ * Protocol (Phase 8): RESP2, the Redis wire protocol.
  * <ul>
- *   <li>The client sends one command per line, terminated by {@code \n}.</li>
- *   <li>The server replies with one line per command.</li>
- *   <li>{@code QUIT} closes the connection.</li>
+ *   <li>Commands arrive as RESP arrays (redis-cli, client libraries) or as
+ *       inline text lines (netcat, telnet). Both are accepted.</li>
+ *   <li>Every reply is sent in RESP2, whatever format the command used,
+ *       exactly like Redis.</li>
+ *   <li>Clients may PIPELINE: send many commands without waiting for each
+ *       reply. Replies come back in the same order.</li>
+ *   <li>{@code QUIT} replies +OK and closes the connection.</li>
+ *   <li>A protocol error replies with an error and closes the connection,
+ *       because the server can no longer tell where the next command starts.</li>
  * </ul>
  *
  * Concurrency (Phase 5): one acceptor thread hands each connection to a
@@ -180,17 +190,41 @@ public class RedisServer {
         String name = Thread.currentThread().getName();
         System.out.println("[" + name + "] client connected: " + client.getRemoteSocketAddress());
         try (client;
-             BufferedReader in = new BufferedReader(
-                     new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
-             BufferedWriter out = new BufferedWriter(
-                     new OutputStreamWriter(client.getOutputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = in.readLine()) != null) {
-                if (line.trim().equalsIgnoreCase("QUIT")) {
-                    writeLine(out, "BYE");
+             BufferedInputStream in = new BufferedInputStream(client.getInputStream());
+             OutputStream out = new BufferedOutputStream(client.getOutputStream())) {
+        // ^ Since Phase 8 we work with BYTES (InputStream/OutputStream), not
+        //   characters (Reader/Writer). RESP lengths count bytes, so turning
+        //   the stream into characters first would make those counts wrong.
+        //   The Buffered* wrappers make "read one byte" cheap: they fetch a
+        //   big chunk from the socket once and hand it out byte by byte.
+            RespReader reader = new RespReader(in);
+            while (true) {
+                List<String> words;
+                try {
+                    words = reader.readCommand();
+                } catch (ProtocolException e) {
+                    send(out, Reply.error("ERR Protocol error: " + e.getMessage()));
+                    break;
+                    // ^ We no longer know where the next command starts, so the
+                    //   only safe thing is to close the connection.
+                } catch (EOFException e) {
+                    break;
+                    // ^ The client disconnected in the middle of a command.
+                }
+                if (words == null) {
+                    break;
+                    // ^ The client closed the connection cleanly.
+                }
+                if (words.isEmpty()) {
+                    continue;
+                    // ^ A blank inline line (someone pressed Enter in netcat).
+                    //   Redis ignores these without replying, and so do we.
+                }
+                if (words.get(0).equalsIgnoreCase("QUIT")) {
+                    send(out, Reply.OK);
                     break;
                 }
-                writeLine(out, executor.execute(line));
+                send(out, executor.execute(words));
                 // ^ Many worker threads run this line at the same time against
                 //   the SAME executor and store. That is safe only because the
                 //   executor holds no per-request state and the store is
@@ -209,10 +243,13 @@ public class RedisServer {
         System.out.println("[" + name + "] client disconnected");
     }
 
-    private static void writeLine(BufferedWriter out, String text) throws IOException {
-        out.write(text);
-        out.write('\n');
+    private static void send(OutputStream out, Reply reply) throws IOException {
+        out.write(RespEncoder.encode(reply));
         out.flush();
+        // ^ flush() after every reply, as before. Pipelining still works: the
+        //   client's extra commands simply wait in our input buffer until we
+        //   loop round to read them. (Flushing only when no more input is
+        //   waiting would save system calls; a Phase 10 optimisation idea.)
     }
 
     private static void closeQuietly(java.io.Closeable c) {

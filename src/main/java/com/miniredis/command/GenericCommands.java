@@ -1,5 +1,6 @@
 package com.miniredis.command;
 
+import com.miniredis.protocol.Reply;
 import com.miniredis.store.MemoryStore;
 
 import java.util.Map;
@@ -9,7 +10,7 @@ import static com.miniredis.command.CommandSpec.writes;
 
 /**
  * Commands that work on a key regardless of what type of value it holds:
- * PING, DEL, EXISTS, EXPIRE, PEXPIREAT, TTL, TYPE, DBSIZE.
+ * PING, ECHO, DEL, EXISTS, EXPIRE, PEXPIREAT, TTL, TYPE, DBSIZE.
  */
 final class GenericCommands {
 
@@ -23,6 +24,7 @@ final class GenericCommands {
     Map<String, CommandSpec> commands() {
         return Map.of(
                 "PING", reads(this::ping),
+                "ECHO", reads(this::echo),
                 "DEL", writes(this::del),
                 "EXISTS", reads(this::exists),
                 "EXPIRE", writes(this::expire),
@@ -38,25 +40,32 @@ final class GenericCommands {
         //   records whether the command changes data (Phase 7).
     }
 
-    private String ping(Command command) {
+    private Reply ping(Command command) {
         Args.exactly(command, 0);
-        return "PONG";
+        return Reply.simple("PONG");
+        // ^ A SIMPLE string (+PONG): a fixed status word, not stored data.
     }
 
-    private String del(Command command) {
+    /** ECHO message  ->  the message, unchanged. Handy for testing a connection. */
+    private Reply echo(Command command) {
         Args.exactly(command, 1);
-        return Replies.bool(store.delete(command.args().get(0)));
+        return Reply.bulk(command.args().get(0));
     }
 
-    private String exists(Command command) {
+    private Reply del(Command command) {
         Args.exactly(command, 1);
-        return Replies.bool(store.exists(command.args().get(0)));
+        return Reply.bool(store.delete(command.args().get(0)));
     }
 
-    private String expire(Command command) {
+    private Reply exists(Command command) {
+        Args.exactly(command, 1);
+        return Reply.bool(store.exists(command.args().get(0)));
+    }
+
+    private Reply expire(Command command) {
         Args.exactly(command, 2);
         long seconds = Args.parsePositiveLong(command.args().get(1));
-        return Replies.bool(store.expire(command.args().get(0), seconds * 1000));
+        return Reply.bool(store.expire(command.args().get(0), seconds * 1000));
     }
 
     /**
@@ -64,33 +73,33 @@ final class GenericCommands {
      * Expiry at an absolute moment. Clients rarely use it directly; the
      * append-only file records every expiry this way (see MemoryStore.expireAt).
      */
-    private String pexpireat(Command command) {
+    private Reply pexpireat(Command command) {
         Args.exactly(command, 2);
         long at = Args.parseLong(command.args().get(1));
         if (at < 0) {
             throw new CommandException("invalid expire time, must be >= 0");
         }
-        return Replies.bool(store.expireAt(command.args().get(0), at));
+        return Reply.bool(store.expireAt(command.args().get(0), at));
     }
 
-    private String ttl(Command command) {
+    private Reply ttl(Command command) {
         Args.exactly(command, 1);
         long millis = store.ttlMillis(command.args().get(0));
         if (millis < 0) {
-            return Replies.integer(millis);
+            return Reply.integer(millis);
             // ^ -1 and -2 are special markers, pass them through unchanged.
         }
-        return Replies.integer((millis + 999) / 1000);
+        return Reply.integer((millis + 999) / 1000);
         // ^ Round UP to whole seconds: 1 ms left is reported as 1, not 0.
     }
 
-    private String type(Command command) {
+    private Reply type(Command command) {
         Args.exactly(command, 1);
-        return store.type(command.args().get(0));
+        return Reply.simple(store.type(command.args().get(0)));
     }
 
-    private String dbsize(Command command) {
+    private Reply dbsize(Command command) {
         Args.exactly(command, 0);
-        return Replies.integer(store.size());
+        return Reply.integer(store.size());
     }
 }

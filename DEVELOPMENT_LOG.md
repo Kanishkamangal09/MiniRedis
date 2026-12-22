@@ -2,7 +2,7 @@
 
 ## Current phase
 
-Phase 7 (persistence) implemented and tested. Next: Phase 8 (RESP2 protocol).
+Phase 8 (RESP2 protocol) implemented and tested; the official redis-cli works against MiniRedis. Next: Phase 9 (Spring Boot client application).
 
 ## Environment (verified 2026-11-19)
 
@@ -45,11 +45,17 @@ Phase 7 (persistence) implemented and tested. Next: Phase 8 (RESP2 protocol).
 - [x] Phase 7: `ServerConfig` with `--port`, `--aof`, `--no-aof`, `--fsync`; shutdown hook flushes and fsyncs the file
 - [x] Phase 7: 36 new tests; suite run 6 times green; removing the write lock made the replay-order test fail 3/3 (verified 2026-12-22)
 - [x] Phase 7: manual check: clean stop + restart, then `kill -9` + restart, all data recovered including TTL countdown
+- [x] Phase 8: `protocol` package: sealed `Reply` (5 RESP2 types), `RespReader` (commands + replies, inline + array, size limits), `RespEncoder` (byte-length bulk strings, CRLF sanitising), `InlineParser` (quotes, escapes)
+- [x] Phase 8: handlers return typed `Reply`; executor takes word lists; server reads/writes RESP with pipelining; QUIT replies +OK; protocol errors close the connection
+- [x] Phase 8: append-only file stored as RESP (values with spaces/newlines safe); Phase 7 text files still load and are converted on startup
+- [x] Phase 8: `ECHO` command; parser upper-cases with `Locale.ROOT`
+- [x] Phase 8: 42 new tests; suite run 6 times green (verified 2026-12-22)
+- [x] Phase 8: verified with redis-cli 8.12.2 (installed via `brew install redis`): all types, spaces, unicode, newlines, errors, interactive mode (driven with expect), and restart with tricky values
 
 ## Pending
 
-- [ ] Commit Phase 7 work
-- [ ] Phase 8: RESP2 protocol so `redis-cli` can connect
+- [ ] Commit Phase 8 work
+- [ ] Phase 9: separate Spring Boot application that talks to MiniRedis over RESP
 
 ## Concepts learned
 
@@ -62,6 +68,7 @@ Phase 7 (persistence) implemented and tested. Next: Phase 8 (RESP2 protocol).
 - Threads vs thread pools, ExecutorService, ScheduledExecutorService, daemon threads, race conditions and lost updates, ConcurrentHashMap and its atomic compute methods, conditional remove, AtomicInteger, CountDownLatch and Future in tests, shutting down threads blocked on socket reads (Phase 5 lesson)
 - Sealed interfaces, ArrayDeque vs ArrayList, HashSet, TreeSet and Comparator chains, red-black tree complexity, generic methods with Class<T> tokens, Supplier/Function functional interfaces, synchronized methods and object monitors, two-level locking, replacing a switch with a handler map, generic type inference errors, validate-everything-first for all-or-nothing commands (Phase 6 lesson)
 - Page cache vs disk, fsync and FileChannel.force, append-only logs, replay, crash repair of a torn last line, atomic rename for safe file replacement, absolute vs relative time in logs, synchronized blocks and a dedicated lock object, enums, pattern-matching switch over a sealed interface, @TempDir tests (Phase 7 lesson)
+- RESP2 framing (length-prefixed bulk strings), bytes vs characters and UTF-8 lengths, byte streams vs Readers, recursion for nested arrays, inline vs array requests, pipelining, untrusted length limits, CRLF injection, default interface methods, Locale.ROOT, round-trip tests, debugging a terminal emulation problem with expect (Phase 8 lesson)
 
 ## Architectural decisions
 
@@ -83,7 +90,10 @@ Phase 7 (persistence) implemented and tested. Next: Phase 8 (RESP2 protocol).
 - Collection changes go through `MemoryStore.modify`, which runs the change inside `ConcurrentHashMap.compute` so create-if-missing, change, and delete-if-empty are one atomic step. Collection classes also use `synchronized` methods so readers never see a half-made change.
 - Missing keys are handled by running the operation on a fresh empty value, which gives Redis's "missing key = empty collection" answers without special cases.
 - Commands are grouped per data type and registered in a name-to-handler map; duplicate names fail at startup. All reply formatting lives in `Replies` to prepare for RESP2.
-- Multi-value replies are space-separated on one line (text protocol limitation until Phase 8).
+- Wire protocol is RESP2 (both array and inline requests); replies are typed `Reply` objects encoded by `RespEncoder`. The executor never sees bytes.
+- The append-only file uses the same RESP encoding as the network, like Redis.
+- `CommandExecutor.execute(String)` is kept as a test/human convenience returning a display string; the server uses `execute(List<String>)`.
+- Server flushes after every reply. Flushing only when no further input is buffered would reduce system calls under pipelining (Phase 10 idea).
 - Persistence is an append-only file of normalized write commands (Redis AOF style). No binary snapshot format; compaction rewrites the AOF from a snapshot of the store instead.
 - With persistence on, all writes hold one executor-wide lock across "apply + append" so the log order matches memory. Reads stay lock-free. Trade-off documented in docs/persistence.md.
 - Default fsync policy is `everysec`, matching Redis. Startup always replays then compacts.
@@ -96,8 +106,8 @@ None yet.
 
 ## Test status
 
-173 tests (161 unit/concurrency/persistence + 12 socket integration), all passing (mvn clean test, 2026-12-22).
+215 tests (197 unit/concurrency/persistence/protocol + 18 socket integration), all passing (mvn clean test, 2026-12-22).
 
 ## Next recommended task
 
-Commit, then start Phase 8: RESP2, the real Redis wire protocol.
+Commit, then start Phase 9: a separate Spring Boot REST application that uses MiniRedis as its data store.

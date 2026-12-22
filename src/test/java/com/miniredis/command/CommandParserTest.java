@@ -59,4 +59,30 @@ class CommandParserTest {
     void rejectsWhitespaceOnlyLine() {
         assertThrows(CommandException.class, () -> CommandParser.parse("   "));
     }
+
+    // ---------- Phase 8 ----------
+
+    @Test
+    void quotedArgumentKeepsSpaces() {
+        Command cmd = CommandParser.parse("set greeting \"hello world\"");
+        assertEquals("SET", cmd.name());
+        assertEquals(List.of("greeting", "hello world"), cmd.args());
+    }
+
+    @Test
+    void unclosedQuoteIsACommandError() {
+        assertThrows(CommandException.class, () -> CommandParser.parse("SET k \"oops"));
+    }
+
+    @Test
+    void fromWordsUpperCasesOnlyTheName() {
+        Command cmd = CommandParser.fromWords(List.of("lpush", "Key", "a b"));
+        assertEquals("LPUSH", cmd.name());
+        assertEquals(List.of("Key", "a b"), cmd.args());
+    }
+
+    @Test
+    void fromWordsRejectsEmpty() {
+        assertThrows(CommandException.class, () -> CommandParser.fromWords(List.of()));
+    }
 }

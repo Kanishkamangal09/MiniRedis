@@ -8,17 +8,18 @@ persistence and the RESP2 protocol.
 
 ## Status
 
-Phase 7 complete: concurrent TCP server with strings, lists, sets and sorted sets, key expiration, and append-only-file persistence.
+Phase 8 complete: a concurrent TCP server speaking RESP2, so the official `redis-cli` can connect. Supports strings, lists, sets and sorted sets, key expiration, and append-only-file persistence.
 
 ## Supported commands
 
-29 commands across four data types. Command names are case-insensitive.
+30 commands across four data types. Command names are case-insensitive.
 
 **Generic** (any key type)
 
 | Command              | Reply                                      |
 |----------------------|--------------------------------------------|
 | `PING`               | `PONG`                                     |
+| `ECHO message`       | the message                                |
 | `DEL key`            | `1` if removed, `0` if missing             |
 | `EXISTS key`         | `1` or `0`                                 |
 | `EXPIRE key seconds` | `1` if set, `0` if no such key             |
@@ -26,7 +27,7 @@ Phase 7 complete: concurrent TCP server with strings, lists, sets and sorted set
 | `TTL key`            | seconds left, `-1` no expiry, `-2` no key  |
 | `TYPE key`           | `string`, `list`, `set`, `zset` or `none`  |
 | `DBSIZE`             | number of keys                             |
-| `QUIT`               | `BYE`, then the connection closes          |
+| `QUIT`               | `OK`, then the connection closes           |
 | `REWRITEAOF`         | compacts the append-only file, `OK`        |
 
 **Strings**
@@ -69,8 +70,13 @@ Phase 7 complete: concurrent TCP server with strings, lists, sets and sorted set
 | `ZCARD key`                                | number of members                    |
 
 Errors are replied as `ERR <message>`. Using a key as the wrong type (for example `LPUSH` on a
-string) replies `WRONGTYPE Operation against a key holding the wrong kind of value`. Multi-value
-replies are printed on one line separated by spaces; an empty result is `(empty array)`.
+string) replies `WRONGTYPE Operation against a key holding the wrong kind of value`.
+
+## Protocol
+
+MiniRedis speaks **RESP2**, the Redis wire protocol, so standard Redis clients work. Values may
+contain spaces, newlines and any UTF-8 text. Pipelining is supported. Plain-text inline commands
+(netcat, telnet) are accepted too. Details: [docs/protocol.md](docs/protocol.md).
 
 ## Persistence
 
@@ -112,21 +118,33 @@ java -jar target/miniredis-server-0.1.0-SNAPSHOT.jar --aof /path/my.aof
 java -jar target/miniredis-server-0.1.0-SNAPSHOT.jar --no-aof             # memory only
 ```
 
-Talk to it from another terminal with netcat. One command per line, `QUIT` to leave:
+Talk to it with the official Redis client (`brew install redis` provides `redis-cli`):
+
+```bash
+redis-cli -p 6379
+127.0.0.1:6379> SET greeting "hello world"
+OK
+127.0.0.1:6379> RPUSH jobs email resize
+(integer) 2
+127.0.0.1:6379> LRANGE jobs 0 -1
+1) "email"
+2) "resize"
+127.0.0.1:6379> GET missing
+(nil)
+```
+
+Or see the raw protocol with netcat. Replies are RESP: `+` simple string, `$` bulk string, `:` integer:
 
 ```bash
 nc localhost 6379
-PING
-PONG
 SET name alice
-OK
++OK
 GET name
+$5
 alice
-QUIT
-BYE
+INCR visits
+:1
 ```
-
-The protocol is plain text, not RESP, so standard Redis clients will not work yet.
 
 ## Project layout
 
@@ -141,7 +159,7 @@ DEVELOPMENT_LOG.md             progress, decisions, next steps
 
 1. In-memory storage engine (SET, GET, DEL, EXISTS)
 2. Command processor
-3. TCP server with a simple text protocol
+3. TCP server (line protocol, replaced by RESP2 in phase 8)
 4. TTL and key expiration
 5. Concurrent clients
 6. Lists, sets, sorted sets
@@ -163,5 +181,6 @@ Redis compatibility or production use.
 - `DEL` takes a single key.
 - `ZRANK` is O(n): Java's `TreeSet` does not track subtree sizes. Redis uses a skip list that
   gives O(log n).
-- Values cannot contain spaces in the text protocol, and `(nil)` / `(empty array)` replies are
-  indistinguishable from values with that exact text. RESP2 (Phase 8) removes both limits.
+- RESP2 only: no RESP3/`HELLO`, `AUTH`, `SELECT`, transactions or pub/sub. Values must be valid
+  UTF-8 text, so arbitrary binary data is not supported.
+- Bulk strings are limited to 64 MB (Redis: 512 MB).

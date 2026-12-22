@@ -5,21 +5,25 @@ recording every change in an **append-only file** (AOF), the same approach as Re
 
 ## How it works
 
-1. **Logging.** After a write command succeeds, it is appended to `data/appendonly.aof` as one line.
-   Reads (`GET`, `LRANGE`, ...) and failed commands are never logged.
+1. **Logging.** After a write command succeeds, it is appended to `data/appendonly.aof`, encoded
+   in RESP exactly as a client would send it (the same format as Redis AOF files). Values with
+   spaces or newlines are therefore stored safely. Reads (`GET`, `LRANGE`, ...) and failed commands
+   are never logged. Files written by phase 7 (one plain-text command per line) still load and are
+   converted to RESP by the startup rewrite.
 2. **Absolute expiry.** `SET k v EX 10` and `EXPIRE k 10` are logged as `PEXPIREAT k <epoch-ms>`.
    A relative TTL replayed after a restart would wrongly restart the countdown.
 3. **Ordering.** Write commands hold one lock across "apply to memory" and "append to file", so the
    file lists writes in exactly the order memory saw them. Reads do not take this lock.
 4. **Startup.** The file is loaded and replayed into an empty store before the server accepts
-   clients. A replay error stops startup and names the bad line.
+   clients. A replay error stops startup and names the bad command.
 5. **Compaction.** At startup, and on the `REWRITEAOF` command, the file is replaced by the shortest
    list of commands that recreates the current data (`INCR x` repeated 1000 times becomes
    `SET x 1000`). The new file is written to a temporary file, fsynced, then atomically renamed
    over the old one, so a crash at any point leaves either the complete old file or the complete
    new file.
-6. **Crash repair.** A crash in the middle of a write can only damage the last line. On load, an
-   incomplete last line is dropped and the file is truncated back to the last complete line.
+6. **Crash repair.** A crash in the middle of a write can only damage the last command. On load, an
+   incomplete last command is dropped and the file is truncated back to the end of the last complete
+   command. Damage anywhere else is reported as corruption and the server refuses to start.
 
 ## Durability guarantees
 

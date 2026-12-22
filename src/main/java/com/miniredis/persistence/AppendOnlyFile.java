@@ -1,37 +1,47 @@
 package com.miniredis.persistence;
 
-import java.io.BufferedWriter;
+import com.miniredis.protocol.ProtocolException;
+import com.miniredis.protocol.RespEncoder;
+import com.miniredis.protocol.RespReader;
+
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.Closeable;
+import java.io.EOFException;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
- * The append-only file (AOF): a log of every write command, one per line.
+ * The append-only file (AOF): a log of every write command.
  *
+ * Format (Phase 8): each command is stored RESP-encoded, exactly as redis-cli
+ * would send it over the network. Real Redis AOF files use the same format.
  * <pre>
- *   SET name alice
- *   RPUSH jobs email resize
- *   PEXPIREAT session 1766412345000
- *   INCR visits
+ *   *3\r\n$3\r\nSET\r\n$4\r\nname\r\n$11\r\nalice smith\r\n
  * </pre>
+ * Because every value carries its length, values may contain spaces and
+ * newlines. The Phase 7 format (one plain-text command per line) is still
+ * READ, because RespReader accepts inline commands; the startup rewrite then
+ * converts such a file to RESP.
  *
- * Replaying the lines in order rebuilds the exact same data. This class only
- * handles the FILE: appending, reading back, crash repair and atomic rewrite.
- * It knows nothing about what the commands mean.
+ * Replaying the commands in order rebuilds the exact same data. This class
+ * only handles the FILE: appending, reading back, crash repair and atomic
+ * rewrite. It knows nothing about what the commands mean.
  *
  * Why "append-only"? Appending to the end of a file is the cheapest and safest
  * write there is. Existing bytes are never modified, so a crash can only ever
- * damage the very last line, and {@link #load} repairs exactly that case.
+ * damage the very last command, and {@link #load} repairs exactly that case.
  */
 public final class AppendOnlyFile implements Closeable {
 // ^ Closeable means "has a close() method", which lets it be used in
@@ -40,7 +50,7 @@ public final class AppendOnlyFile implements Closeable {
     private final Path path;
     private final FsyncPolicy policy;
     private FileChannel channel;
-    private BufferedWriter writer;
+    private OutputStream out;
     private ScheduledExecutorService fsyncTimer;
     private boolean closed;
 
@@ -73,65 +83,76 @@ public final class AppendOnlyFile implements Closeable {
     }
 
     /**
-     * Reads every complete line of an existing file. A missing file means an
-     * empty database.
+     * Reads every complete command of an existing file. A missing file means
+     * an empty database.
      *
-     * CRASH REPAIR: if the process died in the middle of writing a line, the
-     * file ends with a partial line and no newline, e.g. "SET name ali". That
-     * line must not be replayed: it would store the wrong value. So it is
-     * dropped, and the file is cut back to the last complete line so the next
-     * append starts on a clean line instead of being glued onto the fragment.
+     * CRASH REPAIR: if the process died in the middle of writing a command,
+     * the file ends with a fragment, e.g. "*3\r\n$3\r\nSET\r\n$4\r\nna". That
+     * fragment must not be replayed. So it is dropped, and the file is cut
+     * back to the end of the last complete command so the next append starts
+     * cleanly instead of being glued onto the fragment.
      *
-     * @return the complete lines, in order
+     * A file that is damaged anywhere ELSE (not just cut short) is a real
+     * corruption, and loading fails rather than guess.
+     *
+     * @return the commands, each as a list of words, in order
+     * @throws IOException if the file is corrupt or cannot be read
      */
-    public static List<String> load(Path path) throws IOException {
+    public static List<List<String>> load(Path path) throws IOException {
         if (!Files.exists(path)) {
             return List.of();
         }
         byte[] bytes = Files.readAllBytes(path);
-        int end = bytes.length;
-        while (end > 0 && bytes[end - 1] != '\n') {
-            end--;
-        }
-        // ^ Walk backwards from the end to just after the last newline.
-        //   We search BYTES, not characters, on purpose: a crash can cut a
-        //   multi-byte UTF-8 character in half, and decoding that would fail.
-        //   The newline byte (10) never appears inside a multi-byte UTF-8
-        //   character, so searching for it in raw bytes is always safe.
-        if (end < bytes.length) {
-            System.err.println("warning: " + path + " ends with an incomplete line ("
-                    + (bytes.length - end) + " bytes), probably from a crash; dropping it");
-            try (FileChannel ch = FileChannel.open(path, StandardOpenOption.WRITE)) {
-                ch.truncate(end);
-                // ^ truncate(n) cuts the file down to exactly n bytes.
+        ByteArrayInputStream in = new ByteArrayInputStream(bytes);
+        RespReader reader = new RespReader(in);
+        List<List<String>> commands = new ArrayList<>();
+        int validEnd = 0;
+        // ^ Byte position just after the last COMPLETE command.
+        while (true) {
+            List<String> words;
+            try {
+                words = reader.readCommand();
+            } catch (EOFException e) {
+                // The file ends in the middle of a command: a torn write.
+                System.err.println("warning: " + path + " ends with an incomplete command ("
+                        + (bytes.length - validEnd) + " bytes), probably from a crash; dropping it");
+                try (FileChannel ch = FileChannel.open(path, StandardOpenOption.WRITE)) {
+                    ch.truncate(validEnd);
+                    // ^ truncate(n) cuts the file down to exactly n bytes.
+                }
+                break;
+            } catch (ProtocolException e) {
+                throw new IOException(path + " is corrupt at byte " + validEnd + ": " + e.getMessage()
+                        + ". Inspect or move the file away to start with an empty database.");
             }
+            if (words == null) {
+                break;
+                // ^ Clean end of file, exactly between two commands.
+            }
+            commands.add(words);
+            validEnd = bytes.length - in.available();
+            // ^ ByteArrayInputStream.available() is exactly the number of
+            //   unread bytes, so this is our current position in the file.
         }
-        if (end == 0) {
-            return List.of();
-        }
-        String text = new String(bytes, 0, end, StandardCharsets.UTF_8);
-        return List.of(text.substring(0, text.length() - 1).split("\n", -1));
-        // ^ Strip the final newline, then split. The -1 keeps empty strings,
-        //   so a blank line in the file becomes an empty entry that replay
-        //   reports as corrupt instead of silently skipping it.
+        return commands;
     }
 
     /**
-     * Appends lines, then makes them durable according to the fsync policy.
+     * Appends commands, then makes them durable according to the fsync policy.
      *
+     * @param commands each command as a list of words, e.g. [SET, name, alice]
      * @throws PersistenceException if the write fails (disk full, ...)
      */
-    public synchronized void append(List<String> lines) {
-        if (lines.isEmpty()) {
+    public synchronized void append(List<List<String>> commands) {
+        if (commands.isEmpty()) {
             return;
         }
         ensureOpen();
         try {
-            for (String line : lines) {
-                writer.write(line);
-                writer.write('\n');
+            for (List<String> words : commands) {
+                out.write(RespEncoder.encodeCommand(words));
             }
-            writer.flush();
+            out.flush();
             // ^ flush() hands the bytes to the OS. From here on they survive
             //   a crash of OUR process. (Not yet a power loss: see FsyncPolicy.)
             if (policy == FsyncPolicy.ALWAYS) {
@@ -147,7 +168,7 @@ public final class AppendOnlyFile implements Closeable {
 
     /**
      * Atomically replaces the whole file with new contents. Used to compact
-     * the log: 1000 lines of "INCR visits" become one line "SET visits 1000".
+     * the log: 1000 "INCR visits" commands become one "SET visits 1000".
      *
      * Safe against crashes at ANY moment, thanks to write-then-rename:
      * <ol>
@@ -159,7 +180,7 @@ public final class AppendOnlyFile implements Closeable {
      * </ol>
      * A crash during step 1 or 2 leaves the old file untouched.
      */
-    public synchronized void rewrite(List<String> lines) {
+    public synchronized void rewrite(List<List<String>> commands) {
         ensureOpen();
         Path tmp = path.resolveSibling(path.getFileName() + ".rewrite.tmp");
         // ^ resolveSibling: same folder, different file name. It must be the
@@ -167,17 +188,15 @@ public final class AppendOnlyFile implements Closeable {
         try {
             try (FileChannel tmpChannel = FileChannel.open(tmp, StandardOpenOption.CREATE,
                     StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
-                 BufferedWriter tmpWriter = new BufferedWriter(
-                         Channels.newWriter(tmpChannel, StandardCharsets.UTF_8))) {
-                for (String line : lines) {
-                    tmpWriter.write(line);
-                    tmpWriter.write('\n');
+                 OutputStream tmpOut = new BufferedOutputStream(Channels.newOutputStream(tmpChannel))) {
+                for (List<String> words : commands) {
+                    tmpOut.write(RespEncoder.encodeCommand(words));
                 }
-                tmpWriter.flush();
+                tmpOut.flush();
                 tmpChannel.force(false);
             }
             Files.move(tmp, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            writer.close();
+            out.close();
             openWriter();
             // ^ Why reopen? Our open channel points at the OLD file's data on
             //   disk, not at the name. After the rename, the name refers to
@@ -199,10 +218,10 @@ public final class AppendOnlyFile implements Closeable {
         if (fsyncTimer != null) {
             fsyncTimer.shutdownNow();
         }
-        writer.flush();
+        out.flush();
         channel.force(false);
-        writer.close();
-        // ^ Closing the writer also closes the channel underneath it.
+        out.close();
+        // ^ Closing the stream also closes the channel underneath it.
     }
 
     public Path path() {
@@ -222,9 +241,10 @@ public final class AppendOnlyFile implements Closeable {
                 StandardOpenOption.WRITE, StandardOpenOption.APPEND);
         // ^ APPEND: every write goes to the END of the file, never over
         //   existing bytes. CREATE: make the file if it does not exist.
-        writer = new BufferedWriter(Channels.newWriter(channel, StandardCharsets.UTF_8));
-        // ^ We open a FileChannel (not just a FileWriter) because only a
-        //   channel offers force(), Java's fsync.
+        out = new BufferedOutputStream(Channels.newOutputStream(channel));
+        // ^ We open a FileChannel (not just a FileOutputStream) because the
+        //   channel offers force(), Java's fsync. A byte stream, not a
+        //   character Writer, because RESP is defined in bytes.
     }
 
     private synchronized void fsyncQuietly() {

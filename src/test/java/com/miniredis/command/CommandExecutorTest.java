@@ -1,9 +1,12 @@
 package com.miniredis.command;
 
+import com.miniredis.protocol.Reply;
 import com.miniredis.store.FakeClock;
 import com.miniredis.store.MemoryStore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -147,6 +150,36 @@ class CommandExecutorTest {
         assertEquals("5", executor.execute("TTL k"));
         assertEquals("0", executor.execute("PEXPIREAT missing 5000"));
         assertTrue(executor.execute("PEXPIREAT k -1").startsWith("ERR"));
+    }
+
+    // ---------- Phase 8: typed replies ----------
+
+    @Test
+    void echoReturnsItsArgument() {
+        assertEquals(Reply.bulk("hello world"), executor.execute(List.of("ECHO", "hello world")));
+    }
+
+    @Test
+    void repliesKeepTheirType() {
+        assertEquals(Reply.OK, executor.execute(List.of("SET", "n", "5")));
+        assertEquals(Reply.bulk("5"), executor.execute(List.of("GET", "n")));
+        // ^ GET returns the STRING "5" (a bulk string)...
+        assertEquals(Reply.integer(6), executor.execute(List.of("INCR", "n")));
+        // ^ ...INCR returns the NUMBER 6 (an integer reply). Same text, different types.
+        assertEquals(Reply.simple("string"), executor.execute(List.of("TYPE", "n")));
+    }
+
+    @Test
+    void storedValueThatLooksLikeNilIsStillABulkString() {
+        executor.execute(List.of("SET", "k", "(nil)"));
+        assertEquals(Reply.bulk("(nil)"), executor.execute(List.of("GET", "k")));
+        assertEquals(Reply.NIL, executor.execute(List.of("GET", "missing")));
+        // ^ The old text protocol could not tell these apart. RESP can.
+    }
+
+    @Test
+    void errorsAreErrorReplies() {
+        assertEquals(new Reply.ErrorReply("ERR unknown command 'NOPE'"), executor.execute(List.of("nope")));
     }
 
     // ---------- INCR ----------

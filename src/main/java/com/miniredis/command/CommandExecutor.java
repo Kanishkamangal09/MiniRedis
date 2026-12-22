@@ -2,35 +2,36 @@ package com.miniredis.command;
 
 import com.miniredis.persistence.AppendOnlyFile;
 import com.miniredis.persistence.PersistenceException;
+import com.miniredis.protocol.Reply;
 import com.miniredis.store.MemoryStore;
 import com.miniredis.store.WrongTypeException;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * Executes client commands against a {@link MemoryStore} and produces the
- * reply text.
+ * Executes client commands against a {@link MemoryStore} and produces typed
+ * {@link Reply} objects. Knows nothing about bytes or sockets: the server turns
+ * replies into RESP2 with RespEncoder.
  *
  * Commands live in one class per data type:
  * <pre>
- *   GenericCommands     PING DEL EXISTS EXPIRE PEXPIREAT TTL TYPE DBSIZE
+ *   GenericCommands     PING ECHO DEL EXISTS EXPIRE PEXPIREAT TTL TYPE DBSIZE
  *   StringCommands      SET GET INCR
  *   ListCommands        LPUSH RPUSH LPOP RPOP LLEN LRANGE
  *   SetCommands         SADD SREM SISMEMBER SMEMBERS SCARD
  *   SortedSetCommands   ZADD ZREM ZRANGE ZRANK ZSCORE ZCARD
  *   (this class)        REWRITEAOF, only when persistence is enabled
  * </pre>
- * Each group hands over a map of "command name to CommandSpec". This executor
- * merges them into one lookup table.
  *
  * Persistence (Phase 7): when given an {@link AppendOnlyFile}, every
  * successful write command is appended to it, and {@link #replay} rebuilds the
  * data from it on startup.
  *
- * Replies: see {@link Replies}. Errors are "ERR message", or
- * "WRONGTYPE message" when a key holds a different type of value.
+ * Errors become {@link Reply.ErrorReply}: "ERR message", or "WRONGTYPE message"
+ * when a key holds a different type of value.
  */
 public class CommandExecutor {
 
@@ -41,7 +42,7 @@ public class CommandExecutor {
     private final AppendOnlyFile aof;
     // ^ null when persistence is disabled.
     private final Object writeLock = new Object();
-    // ^ A plain Object used purely as a LOCK. See execute(Command) for why.
+    // ^ A plain Object used purely as a LOCK. See run() for why.
 
     /** An executor without persistence: data lives in memory only. */
     public CommandExecutor(MemoryStore store) {
@@ -71,32 +72,106 @@ public class CommandExecutor {
     }
 
     /**
-     * Parses and executes one raw line of client input. Never throws for bad
-     * client input: errors become replies, so the connection stays alive.
+     * Executes one command given as words, e.g. [SET, name, alice], exactly
+     * as they arrive from a RESP array. This is what the server calls.
      *
-     * @param line raw text from the client
-     * @return the reply text (without a trailing newline)
+     * Never throws for bad client input: errors become ErrorReply, so the
+     * connection stays alive.
      */
-    public String execute(String line) {
+    public Reply execute(List<String> words) {
         try {
-            return execute(CommandParser.parse(line));
+            return run(CommandParser.fromWords(words));
         } catch (CommandException e) {
-            return "ERR " + e.getMessage();
+            return Reply.error("ERR " + e.getMessage());
         } catch (WrongTypeException e) {
-            return "WRONGTYPE " + e.getMessage();
+            return Reply.error("WRONGTYPE " + e.getMessage());
         } catch (PersistenceException e) {
             System.err.println("ERROR: " + e.getMessage());
-            return "ERR " + e.getMessage() + " (the change was applied in memory but may not survive a restart)";
+            return Reply.error("ERR " + e.getMessage()
+                    + " (the change was applied in memory but may not survive a restart)");
             // ^ Honest reply: the store already changed, but the log write
             //   failed (disk full?). Pretending all is well would hide data loss.
         }
     }
 
     /**
-     * Executes an already-parsed command, recording it in the append-only file
-     * if it is a write and persistence is enabled.
+     * Convenience for tests and typed input: parses a line like
+     * {@code SET greeting "hello world"}, executes it, and returns the reply
+     * in human-readable form (see {@link Reply#toDisplayString()}).
      */
-    public String execute(Command command) {
+    public String execute(String line) {
+        Command command;
+        try {
+            command = CommandParser.parse(line);
+        } catch (CommandException e) {
+            return "ERR " + e.getMessage();
+        }
+        List<String> words = new ArrayList<>();
+        words.add(command.name());
+        words.addAll(command.args());
+        return execute(words).toDisplayString();
+    }
+
+    /**
+     * Rebuilds the store by executing every command of a saved log, in order.
+     * Nothing is logged while replaying (the commands are already in the file).
+     *
+     * @return how many commands were replayed
+     * @throws IllegalStateException if a command cannot be executed, naming it
+     */
+    public int replay(List<List<String>> log) {
+        int replayed = 0;
+        for (int i = 0; i < log.size(); i++) {
+            List<String> words = log.get(i);
+            if (words.isEmpty()) {
+                continue;
+                // ^ A blank line in an old (Phase 7, text) file: nothing to do.
+            }
+            try {
+                Command command = CommandParser.fromWords(words);
+                lookup(command).handler().handle(command);
+                replayed++;
+            } catch (CommandException | WrongTypeException e) {
+            // ^ MULTI-CATCH: one block for two exception types.
+                throw new IllegalStateException("append-only file command " + (i + 1)
+                        + " cannot be replayed (" + e.getMessage() + "): " + String.join(" ", words));
+                // ^ Refuse to start rather than skip the command. Skipping
+                //   would start the server with silently wrong data, which is
+                //   worse than not starting.
+            }
+        }
+        return replayed;
+    }
+
+    /**
+     * Compacts the append-only file to the shortest set of commands that
+     * recreates the current data. Holds the write lock, so no write can slip
+     * in between "take snapshot" and "replace file" and be lost.
+     *
+     * @return number of commands in the new file
+     * @throws IllegalStateException if persistence is disabled
+     */
+    public int rewriteAppendOnlyFile() {
+        if (aof == null) {
+            throw new IllegalStateException("persistence is disabled");
+        }
+        synchronized (writeLock) {
+            List<List<String>> snapshot = SnapshotSerializer.toCommands(store.snapshot());
+            aof.rewrite(snapshot);
+            return snapshot.size();
+        }
+    }
+
+    // ---------- internals ----------
+
+    /**
+     * Runs a command, recording it in the append-only file if it is a write
+     * and persistence is enabled.
+     *
+     * @throws CommandException   for bad arguments or an unknown command
+     * @throws WrongTypeException if a key holds the wrong type of value
+     */
+    private Reply run(Command command) {
         CommandSpec spec = lookup(command);
         if (!spec.writes() || aof == null) {
             return spec.handler().handle(command);
@@ -117,66 +192,19 @@ public class CommandExecutor {
         //   saw. Holding one lock across "apply + log" makes the pair atomic.
         //
         //   COST: writes no longer run in parallel. Real Redis executes every
-        //   command on a single thread for exactly this kind of reason, so
-        //   we are in good company.
-            String reply = spec.handler().handle(command);
+        //   command on a single thread for exactly this kind of reason.
+            Reply reply = spec.handler().handle(command);
             // ^ If the handler throws (bad arguments, WRONGTYPE), we never
             //   reach the next line, so failed commands are never logged.
-            aof.append(logLinesFor(command, reply));
+            aof.append(logEntriesFor(command, reply));
             return reply;
         }
     }
 
-    /**
-     * Rebuilds the store by executing every line of a saved log, in order.
-     * Nothing is logged while replaying (the lines are already in the file).
-     *
-     * @return how many lines were replayed
-     * @throws IllegalStateException if a line cannot be executed, naming the line
-     */
-    public int replay(List<String> lines) {
-        for (int i = 0; i < lines.size(); i++) {
-            String line = lines.get(i);
-            try {
-                Command command = CommandParser.parse(line);
-                lookup(command).handler().handle(command);
-            } catch (CommandException | WrongTypeException e) {
-            // ^ MULTI-CATCH: one block for two exception types.
-                throw new IllegalStateException("append-only file line " + (i + 1)
-                        + " cannot be replayed (" + e.getMessage() + "): " + line);
-                // ^ Refuse to start rather than skip the line. Skipping would
-                //   start the server with silently wrong data, which is worse
-                //   than not starting. The message says exactly where to look.
-            }
-        }
-        return lines.size();
-    }
-
-    /**
-     * Compacts the append-only file to the shortest set of commands that
-     * recreates the current data. Holds the write lock, so no write can slip
-     * in between "take snapshot" and "replace file" and be lost.
-     *
-     * @return number of lines in the new file
-     * @throws IllegalStateException if persistence is disabled
-     */
-    public int rewriteAppendOnlyFile() {
-        if (aof == null) {
-            throw new IllegalStateException("persistence is disabled");
-        }
-        synchronized (writeLock) {
-            List<String> lines = SnapshotSerializer.toCommands(store.snapshot());
-            aof.rewrite(lines);
-            return lines.size();
-        }
-    }
-
-    // ---------- internals ----------
-
-    private String rewriteAofCommand(Command command) {
+    private Reply rewriteAofCommand(Command command) {
         Args.exactly(command, 0);
         rewriteAppendOnlyFile();
-        return Replies.OK;
+        return Reply.OK;
     }
 
     private CommandSpec lookup(Command command) {
@@ -192,31 +220,33 @@ public class CommandExecutor {
      * command itself, except that RELATIVE expiry is converted to ABSOLUTE:
      * "SET k v EX 10" replayed tomorrow must not give k 10 fresh seconds.
      */
-    private List<String> logLinesFor(Command command, String reply) {
+    private List<List<String>> logEntriesFor(Command command, Reply reply) {
         String key = command.args().get(0);
         // ^ Every write command has the key as its first argument, and the
         //   handler already verified the argument count, so this is safe.
         if (command.name().equals("SET") && command.argCount() == 4) {
-            return List.of("SET " + key + " " + command.args().get(1), absoluteExpiryLine(key));
+            return List.of(List.of("SET", key, command.args().get(1)), absoluteExpiry(key));
         }
         if (command.name().equals("EXPIRE")) {
-            return reply.equals("1") ? List.of(absoluteExpiryLine(key)) : List.of();
-            // ^ "0" means the key did not exist: nothing changed, log nothing.
+            return reply.equals(Reply.integer(1)) ? List.of(absoluteExpiry(key)) : List.of();
+            // ^ Records compare by content, so this is true exactly when the
+            //   reply was :1. A :0 means the key did not exist: log nothing.
         }
-        return List.of(command.name() + " " + String.join(" ", command.args()));
-        // ^ Re-built from the parsed command, so the log always has one space
-        //   between words and an upper-case name, whatever the client typed.
+        List<String> words = new ArrayList<>();
+        words.add(command.name());
+        words.addAll(command.args());
+        return List.of(words);
     }
 
-    private String absoluteExpiryLine(String key) {
+    private List<String> absoluteExpiry(String key) {
         long at = store.expiresAt(key);
         if (at < 0) {
-            return "DEL " + key;
+            return List.of("DEL", key);
             // ^ Practically unreachable (the key expired in the microseconds
             //   since the command ran), but if it happens, the honest log
             //   entry is "this key is gone".
         }
-        return "PEXPIREAT " + key + " " + at;
+        return List.of("PEXPIREAT", key, String.valueOf(at));
     }
 
     private void register(Map<String, CommandSpec> group) {

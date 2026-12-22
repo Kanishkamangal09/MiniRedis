@@ -1,5 +1,6 @@
 package com.miniredis.command;
 
+import com.miniredis.protocol.Reply;
 import com.miniredis.store.MemoryStore;
 import com.miniredis.store.SortedSetValue;
 import com.miniredis.store.SortedSetValue.ScoredMember;
@@ -40,7 +41,7 @@ final class SortedSetCommands {
     }
 
     /** ZADD key score member [score member ...]  ->  how many members were new */
-    private String zadd(Command command) {
+    private Reply zadd(Command command) {
         Args.atLeast(command, 3);
         if ((command.argCount() - 1) % 2 != 0) {
         // ^ After the key, arguments must come in pairs. % is the remainder
@@ -66,11 +67,11 @@ final class SortedSetCommands {
                     return count;
                 });
         // ^ A lambda body can be a whole block in { }, ending with return.
-        return Replies.integer(added);
+        return Reply.integer(added);
     }
 
     /** ZREM key member [member ...]  ->  how many members were removed */
-    private String zrem(Command command) {
+    private Reply zrem(Command command) {
         Args.atLeast(command, 2);
         List<String> members = command.args().subList(1, command.argCount());
         int removed = store.modify(command.args().get(0), SortedSetValue.class,
@@ -83,11 +84,11 @@ final class SortedSetCommands {
                     }
                     return count;
                 });
-        return Replies.integer(removed);
+        return Reply.integer(removed);
     }
 
     /** ZRANGE key start stop [WITHSCORES]  ->  members in score order */
-    private String zrange(Command command) {
+    private Reply zrange(Command command) {
         boolean withScores = command.argCount() == 4
                 && command.args().get(3).equalsIgnoreCase("WITHSCORES");
         if (command.argCount() != 3 && !withScores) {
@@ -101,36 +102,38 @@ final class SortedSetCommands {
         for (ScoredMember m : range) {
             reply.add(m.member());
             if (withScores) {
-                reply.add(Replies.score(m.score()));
+                reply.add(ScoreFormat.format(m.score()));
                 // ^ Redis WITHSCORES interleaves: member, score, member, score.
             }
         }
-        return Replies.array(reply);
+        return Reply.bulkArray(reply);
+        // ^ Redis sends scores as bulk STRINGS, not numbers, so a client gets
+        //   the exact text. We do the same.
     }
 
     /** ZRANK key member  ->  0-based position by score, or (nil) */
-    private String zrank(Command command) {
+    private Reply zrank(Command command) {
         Args.exactly(command, 2);
         String member = command.args().get(1);
         Integer rank = store.read(command.args().get(0), SortedSetValue.class,
                 SortedSetValue::new, zset -> zset.rank(member));
-        return rank == null ? Replies.NIL : Replies.integer(rank);
+        return rank == null ? Reply.NIL : Reply.integer(rank);
     }
 
     /** ZSCORE key member  ->  the score, or (nil) */
-    private String zscore(Command command) {
+    private Reply zscore(Command command) {
         Args.exactly(command, 2);
         String member = command.args().get(1);
         Double score = store.read(command.args().get(0), SortedSetValue.class,
                 SortedSetValue::new, zset -> zset.score(member));
-        return score == null ? Replies.NIL : Replies.score(score);
+        return score == null ? Reply.NIL : Reply.bulk(ScoreFormat.format(score));
     }
 
     /** ZCARD key  ->  number of members */
-    private String zcard(Command command) {
+    private Reply zcard(Command command) {
         Args.exactly(command, 1);
         int size = store.read(command.args().get(0), SortedSetValue.class,
                 SortedSetValue::new, SortedSetValue::size);
-        return Replies.integer(size);
+        return Reply.integer(size);
     }
 }

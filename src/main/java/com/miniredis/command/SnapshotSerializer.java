@@ -14,6 +14,9 @@ import java.util.List;
  * Turns the current contents of the store into the SHORTEST list of commands
  * that rebuilds it. Used to compact the append-only file.
  *
+ * Each command is a list of words, not one joined string: since Phase 8 the
+ * file is RESP-encoded, so a value may safely contain spaces or newlines.
+ *
  * <pre>
  *   history in the log                  after rewriting
  *   INCR visits   (x 1000 lines)        SET visits 1000
@@ -25,11 +28,11 @@ final class SnapshotSerializer {
     private SnapshotSerializer() {
     }
 
-    static List<String> toCommands(List<KeySnapshot> snapshot) {
-        List<String> lines = new ArrayList<>();
+    static List<List<String>> toCommands(List<KeySnapshot> snapshot) {
+        List<List<String>> commands = new ArrayList<>();
         for (KeySnapshot s : snapshot) {
             String key = s.key();
-            lines.add(switch (s.value()) {
+            commands.add(switch (s.value()) {
             // ^ A PATTERN-MATCHING SWITCH (Java 21). Each case checks the
             //   value's class AND gives it a typed name in one go:
             //   "case ListValue list" means "if it is a ListValue, call it
@@ -39,30 +42,38 @@ final class SnapshotSerializer {
             //   every possibility. If we ever add a fifth value type, this
             //   switch stops compiling until we handle it. That is the payoff
             //   of the sealed interface from Phase 6.
-                case StringValue str -> "SET " + key + " " + str.value();
-                case ListValue list -> "RPUSH " + key + " " + String.join(" ", list.range(0, -1));
-                case SetValue set -> "SADD " + key + " " + String.join(" ", set.members());
-                case SortedSetValue zset -> zaddLine(key, zset);
+                case StringValue str -> List.of("SET", key, str.value());
+                case ListValue list -> command("RPUSH", key, list.range(0, -1));
+                case SetValue set -> command("SADD", key, set.members());
+                case SortedSetValue zset -> zaddCommand(key, zset);
             });
             // Empty collections never exist (Phase 6 rule), so none of these
             // lines can end up with a missing argument.
             if (s.hasExpiry()) {
-                lines.add("PEXPIREAT " + key + " " + s.expiresAtMillis());
+                commands.add(List.of("PEXPIREAT", key, String.valueOf(s.expiresAtMillis())));
             }
         }
-        return lines;
+        return commands;
     }
 
-    private static String zaddLine(String key, SortedSetValue zset) {
-        StringBuilder line = new StringBuilder("ZADD ").append(key);
-        // ^ StringBuilder builds a string piece by piece without creating a
-        //   new String object for every "+". Worth it inside loops.
+    /** [name, key, values...] */
+    private static List<String> command(String name, String key, List<String> values) {
+        List<String> words = new ArrayList<>(values.size() + 2);
+        words.add(name);
+        words.add(key);
+        words.addAll(values);
+        return words;
+    }
+
+    private static List<String> zaddCommand(String key, SortedSetValue zset) {
+        List<String> words = new ArrayList<>(List.of("ZADD", key));
         for (ScoredMember m : zset.range(0, -1)) {
-            line.append(' ').append(Replies.score(m.score())).append(' ').append(m.member());
-            // ^ Replies.score prints doubles in a form Double.parseDouble reads
+            words.add(ScoreFormat.format(m.score()));
+            // ^ ScoreFormat prints doubles in a form Double.parseDouble reads
             //   back EXACTLY (Java's double-to-text conversion is designed to
             //   round-trip), so scores survive a rewrite bit for bit.
+            words.add(m.member());
         }
-        return line.toString();
+        return words;
     }
 }

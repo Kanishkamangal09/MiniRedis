@@ -24,7 +24,7 @@ import java.util.concurrent.TimeUnit;
 /**
  * TCP server for MiniRedis.
  *
- * Protocol (Phase 8): RESP2, the Redis wire protocol.
+ * Protocol: RESP2, the Redis wire protocol.
  * <ul>
  *   <li>Commands arrive as RESP arrays (redis-cli, client libraries) or as
  *       inline text lines (netcat, telnet). Both are accepted.</li>
@@ -38,7 +38,7 @@ import java.util.concurrent.TimeUnit;
  * </ul>
  *
  * Concurrency: one acceptor thread hands each connection to its own VIRTUAL
- * thread (Phase 10; Phase 5 used a fixed pool of 64 platform threads). Up to
+ * thread (see the comment in start() for why not a fixed thread pool). Up to
  * {@code maxClients} clients may be connected at once; one more is refused with
  * an error, as Redis does. All clients share one {@link CommandExecutor} and
  * therefore one store, which is why the store must be thread-safe.
@@ -61,7 +61,7 @@ public class RedisServer {
     private Thread acceptThread;
     private ExecutorService workers;
     // ^ "ExecutorService" is the interface: "something that runs tasks for
-    //   me". Since Phase 10 it starts one virtual thread per task.
+    //   me". Here it starts one virtual thread per task.
 
     public RedisServer(int port, CommandExecutor executor) {
         this(port, DEFAULT_MAX_CLIENTS, executor);
@@ -95,8 +95,8 @@ public class RedisServer {
         serverSocket = new ServerSocket(requestedPort);
         workers = Executors.newThreadPerTaskExecutor(
                 Thread.ofVirtual().name("miniredis-client-", 1).factory());
-        // ^ PHASE 10 FIX. Phase 5 used a fixed pool of 64 PLATFORM threads.
-        //   Benchmarking with 100 clients exposed the flaw: a thread stays
+        // ^ WHY NOT A FIXED THREAD POOL: an earlier version used 64 platform
+        //   threads. Benchmarking with 100 clients exposed the flaw: a thread stays
         //   busy for as long as its client is CONNECTED, even when the client
         //   is idle. Clients 65-100 waited in the queue forever, and anyone
         //   could lock the server by opening 64 idle connections.
@@ -188,7 +188,7 @@ public class RedisServer {
             }
             openClients.add(client);
             workers.submit(() -> handleClient(client));
-            // ^ THE Phase 5 change. Instead of serving the client here (and
+            // ^ The key concurrency step. Instead of serving the client here (and
             //   blocking the acceptor until it leaves), we hand the pool a task
             //   and immediately loop back to accept() for the next client.
             //   The lambda captures "client" so each task serves its own socket.
@@ -201,10 +201,10 @@ public class RedisServer {
         try (client;
              InputStream in = client.getInputStream();
              OutputStream out = new BufferedOutputStream(client.getOutputStream())) {
-        // ^ Since Phase 8 we work with BYTES (InputStream/OutputStream), not
+        // ^ We work with BYTES (InputStream/OutputStream), not
         //   characters (Reader/Writer). RESP lengths count bytes, so turning
         //   the stream into characters first would make those counts wrong.
-        //   RespReader buffers the input itself (Phase 10); BufferedOutputStream
+        //   RespReader buffers the input itself; BufferedOutputStream
         //   collects reply bytes so each flush is one socket write.
             RespReader reader = new RespReader(in);
             while (true) {
@@ -275,8 +275,8 @@ public class RedisServer {
      * Sends the buffered replies, unless the client has already sent more
      * commands that we have not processed yet.
      *
-     * Phase 10: before, every reply was flushed on its own, so a pipeline of
-     * 16 commands cost 16 socket writes (16 system calls). Now replies pile up
+     * Flushing every reply on its own would make a pipeline of 16 commands
+     * cost 16 socket writes (16 system calls). Instead replies pile up
      * in the buffer while more commands are waiting, and go out together in
      * one write once the input runs dry.
      *

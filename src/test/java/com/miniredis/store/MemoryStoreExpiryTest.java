@@ -143,7 +143,7 @@ class MemoryStoreExpiryTest {
         assertEquals(0, store.purgeExpired());
     }
 
-    // ---------- absolute expiry (Phase 7) ----------
+    // ---------- absolute expiry ----------
 
     @Test
     void expireAtSetsAbsoluteExpiry() {

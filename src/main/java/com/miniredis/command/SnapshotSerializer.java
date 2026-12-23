@@ -14,8 +14,8 @@ import java.util.List;
  * Turns the current contents of the store into the SHORTEST list of commands
  * that rebuilds it. Used to compact the append-only file.
  *
- * Each command is a list of words, not one joined string: since Phase 8 the
- * file is RESP-encoded, so a value may safely contain spaces or newlines.
+ * Each command is a list of words, not one joined string: the file is
+ * RESP-encoded, so a value may safely contain spaces or newlines.
  *
  * <pre>
  *   history in the log                  after rewriting
@@ -41,13 +41,13 @@ final class SnapshotSerializer {
             //   because RedisValue is SEALED: it knows these four cases cover
             //   every possibility. If we ever add a fifth value type, this
             //   switch stops compiling until we handle it. That is the payoff
-            //   of the sealed interface from Phase 6.
+            //   of making RedisValue a sealed interface.
                 case StringValue str -> List.of("SET", key, str.value());
                 case ListValue list -> command("RPUSH", key, list.range(0, -1));
                 case SetValue set -> command("SADD", key, set.members());
                 case SortedSetValue zset -> zaddCommand(key, zset);
             });
-            // Empty collections never exist (Phase 6 rule), so none of these
+            // Empty collections never exist (the store deletes them), so none of these
             // lines can end up with a missing argument.
             if (s.hasExpiry()) {
                 commands.add(List.of("PEXPIREAT", key, String.valueOf(s.expiresAtMillis())));

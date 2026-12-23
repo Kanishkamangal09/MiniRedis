@@ -37,7 +37,7 @@ final class GenericCommands {
         //   method into a CommandHandler object without calling it. The
         //   executor will call it later, when a PING arrives.
         //   reads(...) / writes(...) wrap it in a CommandSpec that also
-        //   records whether the command changes data (Phase 7).
+        //   records whether the command changes data (for persistence).
     }
 
     private Reply ping(Command command) {

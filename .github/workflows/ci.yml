@@ -1,0 +1,28 @@
+name: CI
+
+# Builds and tests both applications on every push and pull request.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Build and test the MiniRedis server
+        # `install` also puts the server jar in the local Maven repository,
+        # which the REST API's integration tests need.
+        run: ./mvnw -B install
+
+      - name: Test the Spring Boot REST API
+        run: ./mvnw -B -f miniredis-rest-api/pom.xml verify

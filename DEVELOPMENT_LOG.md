@@ -2,7 +2,7 @@
 
 ## Current phase
 
-Phase 10 (performance) complete. All roadmap phases done. Next: portfolio wrap-up (final README pass, resume and interview material).
+Complete: version 1.0.0. All ten roadmap phases and the release polish are done.
 
 ## Environment (verified 2026-11-19)
 
@@ -64,8 +64,8 @@ Phase 10 (performance) complete. All roadmap phases done. Next: portfolio wrap-u
 
 ## Pending
 
-- [ ] Commit Phase 10 work
-- [ ] Wrap-up: final README review, GitHub description, resume bullets, interview walkthrough
+- [x] Release polish (2026-12-23): version 1.0.0, short jar names (`target/miniredis.jar`), MIT license, Maven Wrapper, GitHub Actions CI for both projects, professional README, `docs/architecture.md` (Mermaid diagrams + design decisions), `docs/commands.md`, phase references removed from code comments
+- [ ] Push to GitHub and confirm the CI workflow passes on JDK 21 (not yet run: the code was only tested locally on JDK 27 compiling for Java 21)
 
 ## Concepts learned
 
@@ -124,7 +124,8 @@ None yet.
 
 Server: 218 tests (198 unit/concurrency/persistence/protocol + 20 socket integration), all passing (mvn clean test, 2026-12-22).
 REST API: 27 tests, all passing (mvn test in miniredis-rest-api/, 2026-12-22).
+Both suites re-run through the Maven Wrapper from a clean build after the release polish: 218 + 27 passing (2026-12-23).
 
 ## Next recommended task
 
-Commit Phase 10, then do the portfolio wrap-up.
+Push to GitHub, check CI, then pick items from "Further work" in the README.

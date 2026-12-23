@@ -22,8 +22,8 @@ import java.util.List;
  * never searches for a separator inside a value, it just reads exactly that
  * many bytes. That is why a value can contain spaces, newlines, anything.
  *
- * Buffering (Phase 10): the reader keeps its own 16 KB buffer and pulls bytes
- * from the stream in big chunks. Profiling showed the Phase 8 version spent
+ * Buffering: the reader keeps its own 16 KB buffer and pulls bytes from the
+ * stream in big chunks. Profiling showed an earlier version spent
  * much of its time in BufferedInputStream.read(), which takes a lock on EVERY
  * byte, and in creating a new ByteArrayOutputStream for every line. Now a byte
  * read is an array access, and number lines like "$5" are parsed straight

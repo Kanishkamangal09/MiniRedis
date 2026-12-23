@@ -25,13 +25,13 @@ import java.util.concurrent.TimeUnit;
 /**
  * The append-only file (AOF): a log of every write command.
  *
- * Format (Phase 8): each command is stored RESP-encoded, exactly as redis-cli
+ * Format: each command is stored RESP-encoded, exactly as redis-cli
  * would send it over the network. Real Redis AOF files use the same format.
  * <pre>
  *   *3\r\n$3\r\nSET\r\n$4\r\nname\r\n$11\r\nalice smith\r\n
  * </pre>
  * Because every value carries its length, values may contain spaces and
- * newlines. The Phase 7 format (one plain-text command per line) is still
+ * newlines. The older plain-text format (one command per line) is still
  * READ, because RespReader accepts inline commands; the startup rewrite then
  * converts such a file to RESP.
  *

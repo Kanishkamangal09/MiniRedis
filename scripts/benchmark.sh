@@ -6,7 +6,7 @@
 #   scripts/benchmark.sh <port> [runs]
 #
 # Start the server yourself first, for example:
-#   java -jar target/miniredis-server-0.1.0-SNAPSHOT.jar --port 6401 --no-aof
+#   java -jar target/miniredis.jar --port 6401 --no-aof
 #   scripts/benchmark.sh 6401
 #
 # Two workloads:

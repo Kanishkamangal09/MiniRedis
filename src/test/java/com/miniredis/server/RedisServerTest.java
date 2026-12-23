@@ -143,7 +143,7 @@ class RedisServerTest {
     void quitClosesConnection() throws IOException {
         try (TestClient client = new TestClient(server.port())) {
             assertEquals("OK", client.send("QUIT"));
-            // ^ Redis replies +OK to QUIT (Phase 3-7 MiniRedis said BYE).
+            // ^ Redis replies +OK to QUIT, and so does MiniRedis.
             assertNull(client.readReply());
             // ^ readLine() returning null means the SERVER closed the socket.
         }
@@ -160,14 +160,14 @@ class RedisServerTest {
         }
     }
 
-    // ---------- Phase 5: concurrency ----------
+    // ---------- concurrency ----------
 
     @Test
     void twoClientsAreServedAtTheSameTime() throws IOException {
         try (TestClient first = new TestClient(server.port());
              TestClient second = new TestClient(server.port())) {
-            // "first" stays connected and idle. In Phase 3 this test would
-            // hang here: the acceptor was busy with "first".
+            // "first" stays connected and idle. A server that handled one
+            // client at a time would hang here, busy with "first".
             assertEquals("PONG", second.send("PING"));
             assertEquals("PONG", first.send("PING"));
         }
@@ -233,7 +233,7 @@ class RedisServerTest {
         assertThrows(IllegalStateException.class, unstarted::port);
     }
 
-    // ---------- Phase 8: RESP2 ----------
+    // ---------- RESP2 ----------
 
     @Test
     void repliesHaveTheirRespTypes() throws IOException {
@@ -309,11 +309,11 @@ class RedisServerTest {
         }
     }
 
-    // ---------- Phase 10: many connections ----------
+    // ---------- many connections ----------
 
     @Test
     void manyIdleClientsDoNotBlockAnActiveOne() throws IOException {
-        // Phase 5-9 regression: with a fixed pool of 64 threads, 64 idle
+        // Regression test: with a fixed pool of 64 threads, 64 idle
         // connections locked everyone else out. With virtual threads, 300
         // idle connections cost almost nothing.
         List<TestClient> idle = new ArrayList<>();

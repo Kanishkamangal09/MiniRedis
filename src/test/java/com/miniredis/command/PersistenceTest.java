@@ -213,7 +213,7 @@ class PersistenceTest {
         // ^ The error names the exact line, so a human can inspect the file.
     }
 
-    // ---------- Phase 8: RESP-encoded file ----------
+    // ---------- RESP-encoded file ----------
 
     @Test
     void valuesWithSpacesAndNewlinesSurviveRestartAndRewrite() throws IOException {
@@ -237,7 +237,7 @@ class PersistenceTest {
     void phase7TextFileIsLoadedAndConvertedToResp() throws IOException {
         aof.close();
         Files.writeString(file, "SET name alice\nRPUSH jobs a b\n");
-        // ^ A file exactly as Phase 7 wrote it.
+        // ^ A file in the older plain-text format.
         aof = AppendOnlyFile.open(file, FsyncPolicy.NO);
         executor = new CommandExecutor(new MemoryStore(clock), aof);
         executor.replay(AppendOnlyFile.load(file));

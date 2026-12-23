@@ -140,7 +140,7 @@ class CommandExecutorTest {
         assertTrue(executor.execute("SET k v EX").startsWith("ERR"));
     }
 
-    // ---------- PEXPIREAT (Phase 7) ----------
+    // ---------- PEXPIREAT ----------
 
     @Test
     void pexpireatExpiresAtAbsoluteTime() {
@@ -152,7 +152,7 @@ class CommandExecutorTest {
         assertTrue(executor.execute("PEXPIREAT k -1").startsWith("ERR"));
     }
 
-    // ---------- Phase 8: typed replies ----------
+    // ---------- typed replies ----------
 
     @Test
     void echoReturnsItsArgument() {

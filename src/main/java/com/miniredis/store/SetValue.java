@@ -10,7 +10,7 @@ import java.util.Set;
  *
  * Backed by {@link HashSet}, which is a HashMap that only uses the keys:
  * <pre>
- *   add / remove / contains   O(1) average, same hashing as Phase 1
+ *   add / remove / contains   O(1) average, same hashing as HashMap
  *   members                   O(n)
  * </pre>
  * Adding a member that is already present does nothing, which is what

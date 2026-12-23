@@ -7,7 +7,7 @@ import java.util.stream.Collectors;
 /**
  * A reply from the server, with its TYPE preserved.
  *
- * Until Phase 7, replies were plain strings, so "3" could not be told apart
+ * If replies were plain strings, "3" could not be told apart
  * from the integer 3, and a missing value "(nil)" could not be told apart from
  * a stored value that happened to be the text "(nil)". RESP2 sends the type on
  * the wire, so the server must know it. These five types are all of RESP2:

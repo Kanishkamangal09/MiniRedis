@@ -7,10 +7,10 @@
     <!-- Identity of this project: like a package name + version -->
     <groupId>com.miniredis</groupId>
     <artifactId>miniredis-server</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>1.0.0</version>
     <packaging>jar</packaging>
     <name>MiniRedis</name>
-    <description>Educational Redis-inspired in-memory key-value server written in plain Java.</description>
+    <description>Redis-compatible (RESP2) in-memory key-value server written in plain Java 21.</description>
 
     <properties>
         <!-- We write Java 21 code. JDK 24 can compile for the 21 language level. -->
@@ -30,6 +30,8 @@
     </dependencies>
 
     <build>
+        <!-- Produce target/miniredis.jar instead of target/miniredis-server-1.0.0.jar -->
+        <finalName>miniredis</finalName>
         <plugins>
             <!-- Tell the jar which class has main(), so `java -jar` works -->
             <plugin>

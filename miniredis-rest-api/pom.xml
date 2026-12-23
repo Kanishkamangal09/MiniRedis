@@ -18,7 +18,7 @@
 
     <groupId>com.miniredis</groupId>
     <artifactId>miniredis-rest-api</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>1.0.0</version>
     <name>MiniRedis REST API</name>
     <description>Spring Boot REST application that uses a MiniRedis server as its data store.</description>
 
@@ -58,12 +58,13 @@
         <dependency>
             <groupId>com.miniredis</groupId>
             <artifactId>miniredis-server</artifactId>
-            <version>0.1.0-SNAPSHOT</version>
+            <version>1.0.0</version>
             <scope>test</scope>
         </dependency>
     </dependencies>
 
     <build>
+        <finalName>miniredis-rest-api</finalName>
         <plugins>
             <!-- `mvn spring-boot:run`, and a runnable jar from `mvn package` -->
             <plugin>

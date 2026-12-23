@@ -19,19 +19,19 @@ import java.util.function.Supplier;
  *       nobody has cleaned it up yet.</li>
  *   <li>ACTIVE expiration: {@link #purgeExpired()} scans and removes expired
  *       keys so that memory is reclaimed even for keys nobody reads again.
- *       Scheduling it periodically is done by the server (Phase 5).</li>
+ *       {@link ExpirationSweeper} runs it periodically.</li>
  * </ul>
  *
  * Time comes from an injected {@link Clock}, so tests can move time forward
  * instantly instead of sleeping.
  *
- * Thread safety (Phase 5): backed by a {@link ConcurrentHashMap}. Single
+ * Thread safety: backed by a {@link ConcurrentHashMap}. Single
  * operations (get/put/remove) are atomic by themselves. The compound
  * operations in this class (check-then-remove, read-then-replace) use the
  * map's atomic helpers ({@code remove(key, value)}, {@code compute}) so that
  * two threads working on the same key can never corrupt it or lose an update.
  *
- * Value types (Phase 6): a key holds one {@link RedisValue}: a string, list,
+ * Value types: a key holds one {@link RedisValue}: a string, list,
  * set or sorted set. Using a key as the wrong type throws
  * {@link WrongTypeException}. Collections are changed through
  * {@link #modify} and read through {@link #read}. Two locks protect them:
@@ -97,7 +97,7 @@ public class MemoryStore {
             throw new IllegalArgumentException("clock must not be null");
         }
         this.data = new ConcurrentHashMap<>();
-        // ^ The ONE-LINE swap promised in Phase 1. Same Map interface, but
+        // ^ Declared as Map, created as ConcurrentHashMap: same interface, but
         //   safe for many threads: internally it locks only the small part
         //   of the table being modified, so unrelated keys never wait for
         //   each other. A plain HashMap used from two threads at once can
@@ -202,7 +202,7 @@ public class MemoryStore {
         //   StringValue, or throws.
     }
 
-    // ---------- value types (Phase 6) ----------
+    // ---------- value types ----------
 
     /**
      * @return "string", "list", "set", "zset", or "none" if the key does not exist

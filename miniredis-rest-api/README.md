@@ -16,9 +16,8 @@ HTTP client ──JSON──▶ KeyController ─▶ KeyValueService ─▶ Mini
 Start MiniRedis first (from the repository root), then the API:
 
 ```bash
-java -jar target/miniredis-server-0.1.0-SNAPSHOT.jar              # MiniRedis on 6379
-cd miniredis-rest-api
-mvn spring-boot:run                                              # API on 8080
+./mvnw package -DskipTests && java -jar target/miniredis.jar    # MiniRedis on 6379 (repository root)
+./mvnw -f miniredis-rest-api/pom.xml spring-boot:run              # API on 8080, in a second terminal
 ```
 
 Point it at another MiniRedis with `--miniredis.port=6380`, or the environment variable
@@ -78,8 +77,8 @@ Errors use the standard problem-detail JSON format (RFC 9457):
 The integration tests start a real MiniRedis server in-process, so install the server jar first:
 
 ```bash
-cd ..            && mvn install -DskipTests   # repository root: installs miniredis-server
-cd miniredis-rest-api && mvn test
+./mvnw install -DskipTests                    # repository root: installs the server jar
+./mvnw -f miniredis-rest-api/pom.xml test
 ```
 
 27 tests cover the client without Spring (pooling, retries after a server restart, concurrency,

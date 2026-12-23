@@ -17,7 +17,7 @@ interface CommandHandler {
 
     /**
      * @param command the parsed command; its name is already known to match
-     * @return the typed reply (since Phase 8; it was a String before)
+     * @return the typed reply
      * @throws CommandException for bad arguments
      */
     Reply handle(Command command);

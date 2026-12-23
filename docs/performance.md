@@ -133,7 +133,7 @@ threading, which only an end-to-end tool like `redis-benchmark` exercises. A JMH
 
 ```bash
 mvn package -DskipTests
-java -jar target/miniredis-server-0.1.0-SNAPSHOT.jar --port 6401 --no-aof    # terminal 1
+java -jar target/miniredis.jar --port 6401 --no-aof    # terminal 1
 scripts/benchmark.sh 6401 3                                                  # terminal 2
 ```
 
@@ -141,7 +141,7 @@ Profile with Java Flight Recorder, then inspect the recording:
 
 ```bash
 java -XX:StartFlightRecording=filename=miniredis.jfr,settings=profile \
-     -jar target/miniredis-server-0.1.0-SNAPSHOT.jar --port 6401 --no-aof
+     -jar target/miniredis.jar --port 6401 --no-aof
 jfr view hot-methods miniredis.jfr
 jfr view allocation-by-site miniredis.jfr
 jfr view gc-pauses miniredis.jfr

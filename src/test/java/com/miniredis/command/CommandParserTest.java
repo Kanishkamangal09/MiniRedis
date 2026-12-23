@@ -60,7 +60,7 @@ class CommandParserTest {
         assertThrows(CommandException.class, () -> CommandParser.parse("   "));
     }
 
-    // ---------- Phase 8 ----------
+    // ---------- quoting and word lists ----------
 
     @Test
     void quotedArgumentKeepsSpaces() {

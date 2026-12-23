@@ -31,9 +31,9 @@ public final class RespEncoder {
 
     /**
      * Writes a reply straight into a stream, e.g. the socket's buffered output.
-     * Phase 10: the server uses this instead of encode(), which built every
-     * reply in a temporary array first and then copied it, two extra
-     * allocations per reply that the profiler flagged.
+     * The server uses this instead of encode(), which builds every reply in a
+     * temporary array first and then copies it: two extra allocations per
+     * reply, which profiling showed to matter under load.
      */
     public static void writeTo(Reply reply, OutputStream out) throws IOException {
         write(reply, out);

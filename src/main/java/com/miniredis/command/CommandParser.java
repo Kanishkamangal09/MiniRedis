@@ -9,7 +9,7 @@ import java.util.Locale;
 /**
  * Turns the words of a client request into a {@link Command}.
  *
- * Since Phase 8 the words usually come ready-made from a RESP array (see
+ * The words usually come ready-made from a RESP array (see
  * RespReader), so this class mostly just separates the name from the
  * arguments. {@link #parse(String)} still accepts a typed line, which is how
  * tests and inline (netcat) commands arrive.

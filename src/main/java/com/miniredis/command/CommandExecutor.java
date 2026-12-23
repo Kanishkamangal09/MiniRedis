@@ -26,7 +26,7 @@ import java.util.Map;
  *   (this class)        REWRITEAOF, only when persistence is enabled
  * </pre>
  *
- * Persistence (Phase 7): when given an {@link AppendOnlyFile}, every
+ * Persistence: when given an {@link AppendOnlyFile}, every
  * successful write command is appended to it, and {@link #replay} rebuilds the
  * data from it on startup.
  *
@@ -125,7 +125,7 @@ public class CommandExecutor {
             List<String> words = log.get(i);
             if (words.isEmpty()) {
                 continue;
-                // ^ A blank line in an old (Phase 7, text) file: nothing to do.
+                // ^ A blank line in an old plain-text file: nothing to do.
             }
             try {
                 Command command = CommandParser.fromWords(words);

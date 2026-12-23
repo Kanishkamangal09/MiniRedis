@@ -14,3 +14,7 @@ target/
 # Logs and local data files produced while running the server
 *.log
 data/
+
+# Java Flight Recorder profiles and JVM crash logs
+*.jfr
+hs_err_pid*.log

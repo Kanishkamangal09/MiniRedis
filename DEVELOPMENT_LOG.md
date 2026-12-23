@@ -65,7 +65,9 @@ Complete: version 1.0.0. All ten roadmap phases and the release polish are done.
 ## Pending
 
 - [x] Release polish (2026-12-23): version 1.0.0, short jar names (`target/miniredis.jar`), MIT license, Maven Wrapper, GitHub Actions CI for both projects, professional README, `docs/architecture.md` (Mermaid diagrams + design decisions), `docs/commands.md`, phase references removed from code comments
-- [ ] Push to GitHub and confirm the CI workflow passes on JDK 21 (not yet run: the code was only tested locally on JDK 27 compiling for Java 21)
+- [x] Pushed to github.com/Kanishkamangal09/MiniRedis, tagged v1.0.0, release published with `miniredis.jar` (2026-12-23)
+- [x] CI green on JDK 21 (GitHub Actions). Fresh clone verified: 98 files, nothing private, all Markdown links resolve, 218 + 27 tests pass, released jar runs (2026-12-23)
+- [x] CI actions upgraded to checkout@v7 / setup-java@v6 after the first run warned that the v4 actions target deprecated Node.js 20
 
 ## Concepts learned
 
@@ -128,4 +130,4 @@ Both suites re-run through the Maven Wrapper from a clean build after the releas
 
 ## Next recommended task
 
-Push to GitHub, check CI, then pick items from "Further work" in the README.
+Pick items from "Further work" in the README, or from the improvement list in the portfolio kit.
